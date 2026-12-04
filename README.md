@@ -17,7 +17,8 @@ Wasm is not a target. The distribution workflow excludes `wasm_mvp`, `wasm_eh`, 
 `Main Extension Distribution Pipeline` builds `windows_amd64` and `linux_amd64`
 on a pull request (reduced CI mode), and also `linux_arm64`, `osx_arm64`, and
 `windows_amd64_mingw` on `main`. `Rust checks` runs fmt, clippy, and the unit
-tests.
+tests. `Live Qdrant` starts `qdrant/qdrant:v1.20.2` as a service container, sets
+`QDRANT_TEST_URL` to its gRPC port, and runs the live test against it.
 
 ## Settings
 

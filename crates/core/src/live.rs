@@ -68,6 +68,9 @@ impl Drop for Guard {
 #[test]
 fn live_qdrant_120() {
     let Some(endpoint) = endpoint() else {
+        if std::env::var("QDRANT_TEST_REQUIRED").as_deref() == Ok("1") {
+            panic!("QDRANT_TEST_REQUIRED=1 but QDRANT_TEST_URL is not set");
+        }
         return;
     };
     live(&endpoint).unwrap();

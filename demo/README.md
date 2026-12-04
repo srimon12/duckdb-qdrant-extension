@@ -262,7 +262,7 @@ Read the output like this:
   and the dataset's embeddings are independent signals; fusion often wins, but
   the actual numbers depend on the query set, so report the run you measured.
 - `hybrid` fuses on Qdrant with `prefetch_limit := 100`; `rrf` fuses the two
-  top-50 lists in DuckDB. They are different candidate pools, so expect close
+  top-10 lists in DuckDB. They are different candidate pools, so expect close
   but not identical numbers.
 - Compare dense recall against exact. Anything below 1.0 is HNSW
   approximation. Raise `hnsw_ef_search` or the collection's HNSW `ef` to trade
@@ -366,16 +366,32 @@ DuckDB 2.0.0, extension built from this tree:
 | --- | --- |
 | hybrid (`qdrant_hybrid_text`, RRF, prefetch 100) | 0.2962 |
 | BM25 (`qdrant_batch` text mode) | 0.2858 |
-| RRF in DuckDB over two top-50 lists | 0.2846 |
+| RRF in DuckDB over two top-10 lists | 0.2846 |
 | dense (`qdrant_batch` dense mode) | 0.2396 |
 
 Dense recall@10 against the exact DuckDB scan: 0.868. The synthetic business
 rule in Act 3 keeps 365 of 500 candidates and moves nDCG@10 to 0.232.
 
+These numbers are a frozen snapshot of one run, not a live query. Date, machine,
+Qdrant version, and extension commit are in
+[`measured-results.md`](measured-results.md).
+
 The same 50 dense queries, same limit and payload fields, as one `qdrant_batch`
 call and as 50 separate `qdrant_query` calls, returned identical
 `(query_id, id, score)` rows: 0 differences. That is one RPC against 50 RPCs,
 not a benchmark, and the demo does not time it.
+
+Check that claim with a fresh in-memory database:
+
+```bash
+python demo/batch_parity.py
+# or: uv run --with duckdb==2.0.0 demo/batch_parity.py --limit 50
+```
+
+`demo/batch_parity.py` needs `out/queries.parquet` from step 3, the built
+extension, and Qdrant. It repeats the one-RPC and 50-call runs, then prints the
+row and query counts, the `EXCEPT` count in both directions, and the
+score-difference count. It never opens `demo/demo.duckdb`.
 
 ## What this demonstrates
 

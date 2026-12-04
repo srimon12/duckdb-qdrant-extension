@@ -339,7 +339,9 @@ hybrid text prefetch with its offset. The live test exercises Qdrant 1.20 only
 when `QDRANT_TEST_URL` points at a gRPC endpoint; it includes a BM25 index,
 `qdrant_text` with `k`/`b`, `qdrant_batch` dense and text parity against
 single-query calls on `(id, score)`, `qdrant_hybrid_text`, fused paging to 130
-distinct rows, and the 128-row batch limit error.
+distinct rows, and the 128-row batch limit error. The `Live Qdrant` workflow runs
+it on every pull request against `qdrant/qdrant:v1.20.2` in a service
+container.
 
 The demo ran end to end on Windows: Qdrant `v1.20.2` in Docker (WSL2), DuckDB
 `v2.0.0` CLI, the extension built from this tree, and the published ESCI
@@ -350,7 +352,7 @@ snapshot (164,900 points). With the first 50 judged queries, re-measured on
 | --- | --- |
 | hybrid, `qdrant_hybrid_text` RRF, prefetch 100 | 0.2962 |
 | BM25, `qdrant_batch` text mode | 0.2858 |
-| RRF in DuckDB over two top-50 lists | 0.2846 |
+| RRF in DuckDB over two top-10 lists | 0.2846 |
 | Dense, `qdrant_batch` dense mode | 0.2396 |
 
 Dense recall@10 against the exact DuckDB scan was 0.868. `EXPLAIN ANALYZE` on the
@@ -363,7 +365,10 @@ the DuckDB `GROUP BY` exactly.
 
 Batch parity: the same 50 dense queries, limit, and payload fields returned
 identical `(query_id, id, score)` rows as 50 separate `qdrant_query` calls. That
-is one RPC against 50; the demo does not time it.
+is one RPC against 50; the demo does not time it. Run
+`python demo/batch_parity.py` to repeat the comparison from a fresh in-memory
+database; it prints the row counts, both `EXCEPT` counts, and the
+score-difference count.
 
 Fused paging: `qdrant_hybrid_text` with `"limit" := 150` on esci-products
 returned 150 rows and 150 distinct ids. The fix is a per-page `offset` on the
