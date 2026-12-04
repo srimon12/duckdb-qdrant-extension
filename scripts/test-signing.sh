@@ -50,7 +50,7 @@ pass "a signed extension verifies with its public key"
 # 2. One changed byte must fail.
 cp "$work/qdrant.duckdb_extension" "$work/flipped.duckdb_extension"
 size=$(wc -c <"$work/flipped.duckdb_extension" | tr -d ' ')
-printf '\377' | dd of="$work/flipped.duckdb_extension" bs=1 seek=$((size / 2)) conv=notrunc status=none
+printf '\377' | dd of="$work/flipped.duckdb_extension" bs=1 seek=$((size / 2)) conv=notrunc 2>/dev/null
 if "$root/scripts/sign-extension.sh" verify "$work/flipped.duckdb_extension" "$work/test.pub.pem" >/dev/null 2>&1; then
 	fail "a one-byte flip still verified"
 fi
