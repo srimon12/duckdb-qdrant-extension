@@ -43,5 +43,8 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
 
+      - name: Test signing scripts
+        run: bash scripts/test-signing.sh
+
       - name: Test
         run: cargo test --workspace --locked

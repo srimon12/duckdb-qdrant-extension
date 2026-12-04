@@ -5,6 +5,7 @@ name: Main Extension Distribution Pipeline
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 
@@ -22,3 +23,85 @@ jobs:
       extension_name: qdrant
       extra_toolchains: rust;python3
       exclude_archs: 'linux_amd64_musl,wasm_mvp,wasm_eh,wasm_threads'
+
+  # Publish only on a v* tag. DuckDB 2.0 custom repositories are a static tree,
+  # so there is nothing to deploy besides the signed artifacts:
+  #   <prefix>/<duckdb_version>/<platform>/qdrant.duckdb_extension.gz
+  #   <prefix>/qdrant/<extension_version>/<duckdb_version>/<platform>/qdrant.duckdb_extension.gz
+  #   <prefix>/.well-known/duckdb-extension-repo.json
+  # See docs/signed-repository.md.
+  publish:
+    name: Sign and publish extension repository
+    needs: duckdb-stable-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download built extensions
+        uses: actions/download-artifact@v7
+        with:
+          pattern: qdrant-*-extension-*
+          path: artifacts
+
+      - name: Sign each platform build
+        env:
+          EXTENSION_SIGNING_KEY: ${{ secrets.EXTENSION_SIGNING_KEY }}
+          EXTENSION_VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${EXTENSION_SIGNING_KEY:-}" ]; then
+            echo "secret EXTENSION_SIGNING_KEY is not set" >&2
+            exit 1
+          fi
+
+          key="$RUNNER_TEMP/extension-signing.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$EXTENSION_SIGNING_KEY" > "$key"
+
+          found=0
+          while IFS= read -r ext; do
+            found=1
+            echo "signing $ext"
+            scripts/sign-extension.sh sign "$ext" "$key"
+            scripts/build-extension-repo.sh "$ext" repo keys/qdrant-release.pub.pem keys/qdrant-reserve.pub.pem
+          done < <(find artifacts -name 'qdrant.duckdb_extension' -type f | sort)
+
+          if [ "$found" = 0 ]; then
+            echo "no extension artifacts were downloaded" >&2
+            exit 1
+          fi
+
+      - name: Upload repository
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.EXTENSION_REPO_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.EXTENSION_REPO_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          REPO_ENDPOINT: ${{ vars.EXTENSION_REPO_ENDPOINT }}
+          REPO_BUCKET: ${{ vars.EXTENSION_REPO_BUCKET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${REPO_ENDPOINT:-}" ] || [ -z "${REPO_BUCKET:-}" ]; then
+            echo "set repository variables EXTENSION_REPO_ENDPOINT and EXTENSION_REPO_BUCKET" >&2
+            exit 1
+          fi
+          if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+            echo "set secrets EXTENSION_REPO_ACCESS_KEY_ID and EXTENSION_REPO_SECRET_ACCESS_KEY" >&2
+            exit 1
+          fi
+
+          cd repo
+          while IFS= read -r file; do
+            case "$file" in
+              *.json) content_type=application/json ;;
+              *) content_type=application/gzip ;;
+            esac
+            # No --content-encoding: DuckDB detects gzip from the bytes.
+            aws s3 cp "$file" "s3://$REPO_BUCKET/${file#./}" \
+              --endpoint-url "$REPO_ENDPOINT" \
+              --content-type "$content_type" \
+              --no-progress
+          done < <(find . -type f | sort)

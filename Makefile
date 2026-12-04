@@ -1,4 +1,4 @@
-.PHONY: clean clean_all
+.PHONY: clean clean_all sign repo
 
 PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
@@ -37,3 +37,16 @@ test_release: test_extension_release
 
 clean: clean_build clean_rust
 clean_all: clean_configure clean
+
+# Signed custom extension repository. See docs/signed-repository.md.
+SIGNED_EXT ?= build/release/$(EXTENSION_NAME).duckdb_extension
+REPO_DIR ?= out/repository
+SIGNING_KEY ?=
+
+sign:
+	@test -n "$(SIGNING_KEY)" || { echo "usage: make sign SIGNING_KEY=/path/to/private.pem"; exit 1; }
+	./scripts/sign-extension.sh sign "$(SIGNED_EXT)" "$(SIGNING_KEY)"
+
+repo:
+	./scripts/build-extension-repo.sh "$(SIGNED_EXT)" "$(REPO_DIR)" \
+		keys/qdrant-release.pub.pem keys/qdrant-reserve.pub.pem
