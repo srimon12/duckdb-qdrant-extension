@@ -45,7 +45,7 @@ Search rows are always `id` VARCHAR, `score` DOUBLE, and `payload` VARCHAR. `id`
 | 1.20 | `qdrant_text`: BM25 on a payload index | A vector query |
 | 1.20.2 | `qdrant_batch`, `qdrant_hybrid_text`: one batch RPC, server-side dense+text fusion | A sparse model |
 
-Full SQL for phase 2 is in [docs/phase-2.md](docs/phase-2.md). Full SQL for phase 3 is in [docs/phase-3.md](docs/phase-3.md). The workload design and a runnable end-to-end example are in [docs/real-world.md](docs/real-world.md) and [demo/](demo/).
+Full SQL for phase 2 is in [docs/phase-2.md](docs/phase-2.md). Full SQL for phase 3 is in [docs/phase-3.md](docs/phase-3.md). The workload design and a runnable end-to-end example are in [docs/real-world.md](docs/real-world.md) and [demo/](demo/). A short path from a running Qdrant to the batch and hybrid functions is in [docs/quickstart-batch-hybrid.md](docs/quickstart-batch-hybrid.md).
 
 ### Phase 0–1
 
