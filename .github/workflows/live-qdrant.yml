@@ -1,0 +1,49 @@
+name: Live Qdrant
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  live-qdrant:
+    name: Live Qdrant 1.20.2
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      qdrant:
+        image: qdrant/qdrant:v1.20.2
+        ports:
+          - 6333:6333
+          - 6334:6334
+    env:
+      QDRANT_TEST_URL: http://127.0.0.1:6334
+      QDRANT_TEST_REQUIRED: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Wait for Qdrant
+        run: |
+          for attempt in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:6333/readyz >/dev/null; then
+              echo "Qdrant ready after $attempt attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:6333/healthz || true
+          echo "Qdrant did not become ready" >&2
+          exit 1
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run live test
+        run: cargo test --locked -p qdrant_core --lib -- --exact live::live_qdrant_120 --nocapture
