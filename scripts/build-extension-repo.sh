@@ -66,7 +66,21 @@ if [ -n "$repository_url" ]; then
 	case "$repository_url" in
 	*/) die "REPOSITORY_URL must not end with a slash" ;;
 	esac
+	case "$repository_url" in
+	*[!A-Za-z0-9._~:/@%+=,-]*) die "REPOSITORY_URL contains unsupported characters" ;;
+	esac
 fi
+
+check_segment() {
+	label=$1
+	value=$2
+	[ -n "$value" ] || die "$label is empty"
+	case "$value" in
+	*/* | *\\* | *..* | *' '* | *'"'* | *"'"* | *$'\t'*)
+		die "$label '$value' contains unsupported characters"
+		;;
+	esac
+}
 
 verified=0
 for key in "$@"; do
@@ -117,8 +131,15 @@ magic=$(read_field 224)
 : "${EXTENSION_VERSION:=$ext_version}"
 [ -n "$EXTENSION_VERSION" ] ||
 	die "$extension has no extension version in its footer; set EXTENSION_VERSION"
-case "$EXTENSION_VERSION" in
-*/* | *' '*) die "EXTENSION_VERSION '$EXTENSION_VERSION' cannot contain a slash or space" ;;
+check_segment "EXTENSION_VERSION" "$EXTENSION_VERSION"
+check_segment "extension name" "$name"
+check_segment "duckdb version" "$duckdb_version"
+check_segment "platform" "$platform"
+case "$name" in
+*[!A-Za-z0-9._-]*) die "extension name '$name' contains unsupported characters" ;;
+esac
+case "$duckdb_version$platform" in
+*[!A-Za-z0-9._+-]*) die "footer version or platform contains unsupported characters" ;;
 esac
 
 case "$abi" in
@@ -159,6 +180,7 @@ cp "$latest_dir/$name.duckdb_extension.gz" "$versioned_dir/$name.duckdb_extensio
 		first=0
 		printf '    "'
 		tr -d '\r' <"$key" | while IFS= read -r line || [ -n "$line" ]; do
+			line=$(printf '%s' "$line" | sed 's/\\/\\\\/g; s/"/\\"/g')
 			printf '%s\\n' "$line"
 		done
 		printf '"'

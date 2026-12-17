@@ -22,7 +22,7 @@ use duckdb_neo::{
 use crate::CATEGORY;
 use crate::args::{
     bm25_weight, failure, invalid, optional_hnsw_ef, optional_string, positive_limit,
-    required_string, score_threshold,
+    required_string, score_threshold, validate_bm25,
 };
 use crate::emit::{Fetched, declare_scored, write_scored};
 use crate::run::run_pages;
@@ -62,6 +62,9 @@ impl TableFunctionCallbacks for TextTable {
         } else {
             field_text
         };
+        let k = bm25_weight(&arguments, 10)?;
+        let b = bm25_weight(&arguments, 11)?;
+        validate_bm25(k, b)?;
         let request = TextRequest {
             scope: Scope {
                 collection,
@@ -89,8 +92,8 @@ impl TableFunctionCallbacks for TextTable {
                 )?,
             },
             text,
-            k: bm25_weight(&arguments, 10)?,
-            b: bm25_weight(&arguments, 11)?,
+            k,
+            b,
         };
         crate::client::enforce_budget(&request.scope.endpoint, request.scope.limit)
             .map_err(invalid)?;

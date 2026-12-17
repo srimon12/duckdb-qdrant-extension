@@ -24,7 +24,7 @@ use qdrant_client::qdrant::QueryBatchPointsBuilder;
 use crate::CATEGORY;
 use crate::args::{
     bm25_weight, failure, invalid, optional_hnsw_ef, optional_string, positive_limit,
-    required_string, score_threshold,
+    required_string, score_threshold, validate_bm25,
 };
 use crate::client::{check_deadline, client, deadline, enforce_budget, retry};
 use crate::emit::{Fetched, declare_batch, write_batch};
@@ -66,6 +66,7 @@ impl TableFunctionCallbacks for BatchTable {
         let field_text = optional_string(&arguments, 4)?;
         let k = bm25_weight(&arguments, 5)?;
         let b = bm25_weight(&arguments, 6)?;
+        validate_bm25(k, b)?;
         let limit =
             batch_limit(positive_limit(&arguments, 7, DEFAULT_LIMIT as i64)?).map_err(invalid)?;
         if mode == BatchMode::Text && !using_text.is_empty() {
@@ -162,7 +163,7 @@ pub fn run_batch(request: &BatchRequest) -> std::result::Result<Vec<BatchRow>, S
         batch_queries(scope, &request.queries),
     )
     .build();
-    let response = retry(|| {
+    let response = retry(deadline_at, || {
         let qdrant = qdrant.clone();
         let batch = batch.clone();
         async move { qdrant.query_batch(batch).await }

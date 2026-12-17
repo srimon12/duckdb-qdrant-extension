@@ -48,6 +48,15 @@ done
 work=$(mktemp -d "${TMPDIR:-/tmp}/duckdb-qdrant-e2e.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
+# Keep repository registrations and installed extensions inside the temp work
+# directory so repeated runs do not touch the user's ~/.duckdb state.
+mkdir -p "$work/home"
+if command -v cygpath >/dev/null 2>&1; then
+	home_prefix=$(cygpath -m "$work/home")
+else
+	home_prefix=$(cd "$work/home" && pwd)
+fi
+
 pass() {
 	printf 'ok: %s\n' "$1"
 }
@@ -78,7 +87,8 @@ else
 fi
 
 run_sql() {
-	"$duckdb_cli" -no-init -no-agent -list "$@"
+	HOME="$home_prefix" USERPROFILE="$home_prefix" XDG_CONFIG_HOME="$home_prefix/.config" \
+		"$duckdb_cli" -no-init -no-agent -list "$@"
 }
 
 # 1. A local file signed with a custom key is checked against the core keys.
@@ -112,15 +122,16 @@ FROM duckdb_extensions()
 WHERE extension_name = 'qdrant' AND installed_from = '$repo_name';
 SELECT count(*) FROM duckdb_functions()
 WHERE function_name IN (
-  'qdrant_query','qdrant_hybrid','qdrant_recommend','qdrant_discover',
-  'qdrant_context','qdrant_scroll','qdrant_collections','qdrant_collection_info',
+  'qdrant_query','qdrant_hybrid','qdrant_hybrid_text','qdrant_text','qdrant_batch',
+  'qdrant_recommend','qdrant_discover','qdrant_context','qdrant_scroll',
+  'qdrant_collections','qdrant_collection_info','qdrant_scan','qdrant_raw_query',
   'qdrant_upsert','qdrant_upsert_one'
 );
 " 2>&1)
 printf '%s\n' "$out" | grep -q "true:REPOSITORY:$repo_name" ||
 	fail "INSTALL AND LOAD did not report a repository install: $out"
-printf '%s\n' "$out" | grep -qx '10' ||
-	fail "the loaded extension did not register its ten base functions: $out"
+printf '%s\n' "$out" | grep -qx '15' ||
+	fail "the loaded extension did not register its fifteen functions: $out"
 printf '%s\n' "$out" | grep -q "$fingerprint" ||
 	fail "CREATE did not report the signing key fingerprint: $out"
 pass "keyless repository registration, INSTALL AND LOAD, and fingerprint match"
@@ -130,9 +141,75 @@ out=$(run_sql -cmd "
 LOAD qdrant FROM $repo_name;
 SELECT count(*) FROM duckdb_functions() WHERE function_name LIKE 'qdrant_%';
 " 2>&1)
-printf '%s\n' "$out" | tail -n 1 | grep -qx '13' ||
+printf '%s\n' "$out" | tail -n 1 | grep -qx '15' ||
 	fail "a later session could not LOAD from the repository: $out"
 pass "a later session loads by repository name without the opt-in"
+
+# 5b. Settings validation, redaction, write gating, and bind-time checks work
+# without a running Qdrant server.
+out=$(run_sql -cmd "
+LOAD qdrant FROM $repo_name;
+SET qdrant_api_key = 'test-secret-value';
+SELECT current_setting('qdrant_api_key');
+SET qdrant_api_key = current_setting('qdrant_api_key');
+SELECT current_setting('qdrant_api_key');
+" 2>&1)
+if printf '%s' "$out" | grep -q 'test-secret-value'; then
+	fail "current_setting leaked the raw API key: $out"
+fi
+[ "$(printf '%s\n' "$out" | grep -c 'qdrant-key-redacted:')" -ge 2 ] ||
+	fail "the API key was not redacted or the token was not reused: $out"
+pass "qdrant_api_key is redacted and a token round-trip is stable"
+
+for bad_sql in \
+	"SET qdrant_allow_hosts = 'host:notaport';" \
+	"SET qdrant_max_points = -1;" \
+	"SET qdrant_timeout_secs = 0;" \
+	"SET qdrant_proxy = 'http://user:pass@127.0.0.1:8080';" \
+	"SET qdrant_url = 'http://user:pass@127.0.0.1:6334';"
+do
+	if out=$(run_sql -cmd "LOAD qdrant FROM $repo_name; $bad_sql" 2>&1); then
+		fail "invalid setting was accepted: $bad_sql"
+	fi
+done
+pass "invalid safety settings are rejected"
+
+if out=$(run_sql -cmd "
+LOAD qdrant FROM $repo_name;
+SELECT * FROM qdrant_upsert(collection := 'x', ids := ['1'], vectors := [[1.0, 2.0]]::DOUBLE[][]);
+" 2>&1); then
+	fail "qdrant_upsert succeeded while writes are disabled"
+fi
+printf '%s' "$out" | grep -q 'writes are disabled' ||
+	fail "write gate error was not clear: $out"
+pass "writes are refused by default"
+
+if out=$(run_sql -cmd "
+LOAD qdrant FROM $repo_name;
+SELECT * FROM qdrant_raw_query(collection := 'x', request := '{\"query\":[1.0],\"unknown\":1}');
+" 2>&1); then
+	fail "qdrant_raw_query accepted an unknown request field"
+fi
+printf '%s' "$out" | grep -q 'unsupported raw request field' ||
+	fail "raw request whitelist error was not clear: $out"
+if out=$(run_sql -cmd "
+LOAD qdrant FROM $repo_name;
+SELECT * FROM qdrant_scan(collection := 'x', fields := 'year BIGINT, YEAR DOUBLE');
+" 2>&1); then
+	fail "qdrant_scan accepted duplicate field names"
+fi
+printf '%s' "$out" | grep -qi 'appears more than once' ||
+	fail "duplicate field error was not clear: $out"
+if out=$(run_sql -cmd "
+LOAD qdrant FROM $repo_name;
+SET qdrant_max_points = 2;
+SELECT * FROM qdrant_query(collection := 'x', query := [1.0, 2.0]::DOUBLE[], \"limit\" := 3);
+" 2>&1); then
+	fail "qdrant_max_points did not reject an oversized query"
+fi
+printf '%s' "$out" | grep -q 'qdrant_max_points' ||
+	fail "budget error was not clear: $out"
+pass "raw request whitelist, typed field validation, and point budget fail at bind time"
 
 # 6. Tampering the published bytes fails the signature check.
 tampered="$work/repo-tampered"

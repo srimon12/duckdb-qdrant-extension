@@ -6,6 +6,7 @@
 //! HTTP CONNECT proxy work without patching `qdrant-client`.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
@@ -32,7 +33,7 @@ const CACHE_LIMIT: usize = 8;
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static CLIENTS: Mutex<Option<HashMap<Endpoint, Client>>> = Mutex::new(None);
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Endpoint {
     pub url: String,
     pub api_key: Option<String>,
@@ -170,6 +171,21 @@ pub fn client(endpoint: &Endpoint) -> Result<Client, CallError> {
     Ok(built)
 }
 
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Endpoint")
+            .field("url", &self.url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("timeout_secs", &self.timeout_secs)
+            .field("ca_cert_path", &self.ca_cert_path)
+            .field("proxy", &self.proxy)
+            .field("max_points", &self.max_points)
+            .field("deadline_ms", &self.deadline_ms)
+            .finish()
+    }
+}
+
 fn build_client(endpoint: &Endpoint) -> Result<Client, CallError> {
     let uri: Uri = endpoint
         .url
@@ -224,6 +240,9 @@ fn parse_proxy(proxy: &str) -> Result<String, CallError> {
         .host_str()
         .ok_or_else(|| CallError::other("qdrant_proxy URL has no host"))?;
     let port = parsed.port().unwrap_or(80);
+    if port == 0 {
+        return Err(CallError::other("qdrant_proxy port must be nonzero"));
+    }
     Ok(proxy_address(host, port))
 }
 
@@ -282,7 +301,8 @@ impl Service<Uri> for ProxyConnector {
             }
             let head = String::from_utf8_lossy(&head);
             let status = head.lines().next().unwrap_or_default();
-            if !status.contains(" 200") {
+            let status_code = status.split_whitespace().nth(1).unwrap_or_default();
+            if status_code != "200" {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::ConnectionAborted,
                     format!("qdrant proxy CONNECT failed: {status}"),
@@ -318,7 +338,8 @@ pub fn check_deadline(deadline: Option<Instant>) -> Result<(), String> {
 }
 
 /// Run a Qdrant call up to three times when the failure is a transient gRPC status.
-pub fn retry<T, F, Fut>(mut operation: F) -> Result<T, CallError>
+/// When a deadline is set, it bounds the whole retry loop and each in-flight RPC.
+pub fn retry<T, F, Fut>(deadline_at: Option<Instant>, mut operation: F) -> Result<T, CallError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, Status>>,
@@ -327,10 +348,34 @@ where
         let mut delay = Duration::from_millis(50);
         let mut attempt = 0;
         loop {
-            match operation().await {
+            let remaining = match deadline_at {
+                Some(at) => {
+                    let now = Instant::now();
+                    if now >= at {
+                        return Err(CallError::other("qdrant call exceeded qdrant_deadline_ms"));
+                    }
+                    Some(at - now)
+                }
+                None => None,
+            };
+            let outcome = match remaining {
+                Some(limit) => match tokio::time::timeout(limit, operation()).await {
+                    Ok(result) => result,
+                    Err(_) => {
+                        return Err(CallError::other("qdrant call exceeded qdrant_deadline_ms"));
+                    }
+                },
+                None => operation().await,
+            };
+            match outcome {
                 Ok(value) => return Ok(value),
                 Err(status) if is_transient(&status) && attempt < 2 => {
                     attempt += 1;
+                    if let Some(at) = deadline_at
+                        && Instant::now() + delay >= at
+                    {
+                        return Err(CallError::other("qdrant call exceeded qdrant_deadline_ms"));
+                    }
                     tokio::time::sleep(delay).await;
                     delay *= 2;
                 }
@@ -338,4 +383,70 @@ where
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_enforces_overall_deadline() {
+        let started = Instant::now();
+        let result = retry(Some(Instant::now() + Duration::from_millis(40)), || async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Err::<(), Status>(Status::unavailable("slow"))
+        });
+        let error = result.expect_err("deadline must fail the call");
+        assert!(error.to_string().contains("qdrant_deadline_ms"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "deadline was not enforced promptly: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn retry_does_not_start_after_expired_deadline() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let result = retry(Some(Instant::now() - Duration::from_millis(1)), || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Ok::<(), Status>(()) }
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn retry_retries_transient_status_then_succeeds() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let result = retry(None, || {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                if call == 0 {
+                    Err(Status::unavailable("try again"))
+                } else {
+                    Ok(42)
+                }
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn budget_rejects_limit_above_max_points() {
+        let mut endpoint = Endpoint {
+            url: "http://localhost:6334".to_string(),
+            api_key: None,
+            timeout_secs: 30,
+            ca_cert_path: None,
+            proxy: None,
+            max_points: 100,
+            deadline_ms: 0,
+        };
+        assert!(enforce_budget(&endpoint, 100).is_ok());
+        assert!(enforce_budget(&endpoint, 101).is_err());
+        endpoint.max_points = 0;
+        assert!(enforce_budget(&endpoint, u64::MAX).is_ok());
+    }
 }

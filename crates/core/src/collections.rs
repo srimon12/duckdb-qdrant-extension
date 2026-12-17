@@ -20,7 +20,7 @@ use qdrant_client::qdrant::CollectionStatus;
 use crate::CATEGORY;
 use crate::args::{failure, optional_string, required_string};
 use crate::client::Endpoint;
-use crate::client::{client, retry};
+use crate::client::{check_deadline, client, deadline, retry};
 use crate::emit::Fetched;
 use crate::error::context;
 use crate::settings::endpoint;
@@ -213,12 +213,15 @@ fn write_i64(
 }
 
 pub fn list_collections(endpoint: &Endpoint) -> std::result::Result<Vec<String>, String> {
+    let deadline_at = deadline(endpoint);
+    check_deadline(deadline_at)?;
     let qdrant = client(endpoint)?;
-    let response = retry(|| {
+    let response = retry(deadline_at, || {
         let qdrant = qdrant.clone();
         async move { qdrant.list_collections().await }
     })
     .map_err(|err| format!("qdrant_collections failed: {err}"))?;
+    check_deadline(deadline_at)?;
     Ok(response
         .collections
         .into_iter()
@@ -227,14 +230,17 @@ pub fn list_collections(endpoint: &Endpoint) -> std::result::Result<Vec<String>,
 }
 
 fn collection_info(bind: &InfoBind) -> std::result::Result<Vec<InfoRow>, String> {
+    let deadline_at = deadline(&bind.endpoint);
+    check_deadline(deadline_at)?;
     let qdrant = client(&bind.endpoint)?;
     let name = bind.name.clone();
-    let response = retry(|| {
+    let response = retry(deadline_at, || {
         let qdrant = qdrant.clone();
         let name = name.clone();
         async move { qdrant.collection_info(name).await }
     })
     .map_err(|err| context("qdrant_collection_info", &bind.name, err))?;
+    check_deadline(deadline_at)?;
     let info = response.result.ok_or_else(|| {
         format!(
             "qdrant_collection_info collection={} returned no info",

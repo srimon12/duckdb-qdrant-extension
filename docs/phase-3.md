@@ -33,6 +33,13 @@ SELECT * FROM qdrant_scroll(
 
 `payload_fields` works the same way as in phase 2.
 
+## Typed scan
+
+For joins and `GROUP BY`, use `qdrant_scan` rather than an attached catalog (the
+DuckDB v2 C API has no storage/catalog `ATTACH` hook). It returns `_qdrant_id`,
+nullable `_qdrant_score`, and typed payload columns with projection pushdown;
+see [Typed scan for joins](../README.md#typed-scan-for-joins).
+
 ## Upsert
 
 Upsert is frozen. The code stays for tests and small writes, but it is not a

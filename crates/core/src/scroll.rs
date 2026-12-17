@@ -149,12 +149,13 @@ pub fn run_scroll(request: &ScrollRequest) -> std::result::Result<Vec<ScrollRow>
             request = request.offset(id);
         }
         let built = request.build();
-        let response = retry(|| {
+        let response = retry(deadline_at, || {
             let qdrant = qdrant.clone();
             let built = built.clone();
             async move { qdrant.scroll(built).await }
         })
         .map_err(|err| context("qdrant_scroll", &scope.collection, err))?;
+        check_deadline(deadline_at)?;
         let count = response.result.len() as u64;
         for point in response.result {
             rows.push(

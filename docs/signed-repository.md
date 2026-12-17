@@ -358,12 +358,17 @@ Trimmed to the rows that apply to this repository on DuckDB 2.0.1.
 - `scripts/test-signing.sh` (run in CI): synthetic 1.2 MiB extension, RSA-2048
   sign/verify, one-byte flip rejection, two-level hash differs from
   `sha256sum`, tree metadata with `version` and `repository_url`, latest and
-  versioned paths, unsigned-build rejection, and unknown-key rejection.
+  versioned paths, unsigned-build rejection, unknown-key rejection, and
+  rejection of unsafe repository URLs, traversal versions, and bad footer
+  segments.
 - `scripts/test-repository-e2e.sh` (run locally and in CI): real DuckDB 2.0.1
-  CLI against a local directory repository built from an ephemeral key; local
-  signed-file rejection, wrong pinned-key rejection, keyless registration,
-  `INSTALL AND LOAD`, `duckdb_extensions()` fingerprint, later-session `LOAD`,
-  and tampered-byte rejection.
+  CLI against a local directory repository built from an ephemeral key, using
+  a temporary home directory; local signed-file rejection, wrong pinned-key
+  rejection, keyless registration, `INSTALL AND LOAD`, `duckdb_extensions()`
+  fingerprint, later-session `LOAD`, tampered-byte rejection, and bind-time SQL
+  checks for settings validation, API-key redaction and token reuse, default
+  write denial, raw-request whitelist errors, typed field validation, and the
+  point budget.
 - `cargo test --workspace` and the live test against `qdrant/qdrant:v1.20.4`
   (see the CI workflow).
 

@@ -89,6 +89,26 @@ if "$root/scripts/build-extension-repo.sh" "$work/other.duckdb_extension" "$work
 fi
 pass "the builder refuses a signature from an unknown key"
 
+# 4c. Unsafe repository URLs, version segments, and footer fields are refused.
+for bad_url in "http://extensions.example.test/qdrant" "https://extensions.example.test/qdrant/" 'https://extensions.example.test/"qdrant'; do
+	if REPOSITORY_URL="$bad_url" \
+		"$root/scripts/build-extension-repo.sh" "$work/qdrant.duckdb_extension" "$work/repo-bad-url" \
+		"$work/test.pub.pem" >/dev/null 2>&1; then
+		fail "the builder accepted unsafe REPOSITORY_URL: $bad_url"
+	fi
+done
+if EXTENSION_VERSION="../../escape" \
+	"$root/scripts/build-extension-repo.sh" "$work/qdrant.duckdb_extension" "$work/repo-bad-version" \
+	"$work/test.pub.pem" >/dev/null 2>&1; then
+	fail "the builder accepted a traversal EXTENSION_VERSION"
+fi
+if EXTENSION_VERSION="bad version" \
+	"$root/scripts/build-extension-repo.sh" "$work/qdrant.duckdb_extension" "$work/repo-bad-space" \
+	"$work/test.pub.pem" >/dev/null 2>&1; then
+	fail "the builder accepted a space in EXTENSION_VERSION"
+fi
+pass "the builder refuses unsafe repository URLs and path segments"
+
 # 5. The builder refuses an unsigned build.
 cat "$work/body" >"$work/unsigned.duckdb_extension"
 {

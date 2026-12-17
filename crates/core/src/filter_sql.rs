@@ -79,6 +79,12 @@ fn lex(text: &str) -> Result<Vec<Token>, String> {
             index = next;
             continue;
         }
+        if ch == '"' {
+            let (value, next) = lex_quoted_ident(&chars, index + 1)?;
+            tokens.push(Token::Ident(value));
+            index = next;
+            continue;
+        }
         let two = chars.get(index + 1).copied();
         match (ch, two) {
             ('!', Some('=')) => {
@@ -179,6 +185,9 @@ fn lex(text: &str) -> Result<Vec<Token>, String> {
                 index += 1;
             }
             let word: String = chars[start..index].iter().collect();
+            if word.split('.').any(str::is_empty) {
+                return Err(format!("invalid field path {word:?} in filter_sql"));
+            }
             let upper = word.to_ascii_uppercase();
             let token = match upper.as_str() {
                 "AND" => Token::And,
@@ -212,6 +221,28 @@ fn lex_string(chars: &[char], mut index: usize) -> Result<(String, usize), Strin
                 value.push('\'');
                 index += 2;
                 continue;
+            }
+            return Ok((value, index + 1));
+        }
+        value.push(ch);
+        index += 1;
+    }
+}
+
+fn lex_quoted_ident(chars: &[char], mut index: usize) -> Result<(String, usize), String> {
+    let mut value = String::new();
+    loop {
+        let Some(&ch) = chars.get(index) else {
+            return Err("unterminated quoted field in filter_sql".to_string());
+        };
+        if ch == '"' {
+            if chars.get(index + 1) == Some(&'"') {
+                value.push('"');
+                index += 2;
+                continue;
+            }
+            if value.is_empty() {
+                return Err("empty quoted field in filter_sql".to_string());
             }
             return Ok((value, index + 1));
         }
@@ -491,6 +522,7 @@ impl Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qdrant_client::qdrant::condition::ConditionOneOf;
 
     #[test]
     fn parses_and_range() {
@@ -526,7 +558,91 @@ mod tests {
         assert!(parse_filter_sql("year = 'a").is_err());
         assert!(parse_filter_sql("year LIKE '202%'").is_err());
         assert!(parse_filter_sql("year IN (1, 'a')").is_err());
+        assert!(parse_filter_sql("year IN ()").is_err());
         assert!(parse_filter_sql("(year = 1").is_err());
+        assert!(parse_filter_sql("year = 1 OR").is_err());
+        assert!(parse_filter_sql("year BETWEEN 1 2").is_err());
+        assert!(parse_filter_sql("year BETWEEN 1 AND").is_err());
+        assert!(parse_filter_sql("a..b = 1").is_err());
+        assert!(parse_filter_sql("a. = 1").is_err());
+        assert!(parse_filter_sql("\"\" = 1").is_err());
+        assert!(parse_filter_sql("\"unterminated = 1").is_err());
+        assert!(parse_filter_sql("year = - 1").is_err());
+        assert!(parse_filter_sql("year = 1e").is_err());
+        assert!(parse_filter_sql("year = 1e999").is_err());
+        assert!(parse_filter_sql("year = 1; DROP TABLE x").is_err());
+        assert!(parse_filter_sql("year = NULL").is_err());
+        assert!(parse_filter_sql("year IS 1").is_err());
+    }
+
+    #[test]
+    fn precedence_binds_not_then_and_then_or() {
+        let filter = parse_filter_sql("a = 1 OR b = 2 AND c = 3")
+            .unwrap()
+            .unwrap();
+        assert_eq!(filter.must.len(), 0);
+        assert_eq!(filter.should.len(), 2);
+        let nested = &filter.should[1];
+        let Some(ConditionOneOf::Filter(inner)) = &nested.condition_one_of else {
+            panic!("expected the AND arm as a nested filter: {nested:?}");
+        };
+        assert_eq!(inner.must.len(), 2);
+
+        let filter = parse_filter_sql("NOT a = 1 AND b = 2").unwrap().unwrap();
+        assert_eq!(filter.must.len(), 2);
+        let Some(ConditionOneOf::Filter(negated)) = &filter.must[0].condition_one_of else {
+            panic!(
+                "expected NOT as a nested must_not filter: {:?}",
+                filter.must[0]
+            );
+        };
+        assert_eq!(negated.must_not.len(), 1);
+
+        let filter = parse_filter_sql("a = 1 AND (b = 2 OR c = 3)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(filter.must.len(), 2);
+        let Some(ConditionOneOf::Filter(or)) = &filter.must[1].condition_one_of else {
+            panic!("expected parenthesized OR as a nested filter");
+        };
+        assert_eq!(or.should.len(), 2);
+    }
+
+    #[test]
+    fn quoted_identifiers_and_escaped_unicode_strings() {
+        let filter =
+            parse_filter_sql("\"and\" = 'x' AND \"münchen\" = 'O''Brien''s café' AND \"a.b\" = 1")
+                .unwrap()
+                .unwrap();
+        assert_eq!(filter.must.len(), 3);
+        let keys: Vec<&str> = filter
+            .must
+            .iter()
+            .map(|condition| match &condition.condition_one_of {
+                Some(ConditionOneOf::Field(field)) => field.key.as_str(),
+                other => panic!("expected field condition, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(keys, vec!["and", "münchen", "a.b"]);
+        let debug = format!("{:?}", filter.must[1]);
+        assert!(debug.contains("O'Brien's café"), "{debug}");
+
+        let filter = parse_filter_sql("author.name = 'Ann' AND year = 2024")
+            .unwrap()
+            .unwrap();
+        assert_eq!(filter.must.len(), 2);
+    }
+
+    #[test]
+    fn parses_bool_in_and_float_equality() {
+        let filter = parse_filter_sql("ok = true AND missing IS NOT NULL AND id IN (1, 2)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(filter.must.len(), 3);
+        let filter = parse_filter_sql("price = 1.5 AND score >= -1e-2")
+            .unwrap()
+            .unwrap();
+        assert_eq!(filter.must.len(), 2);
     }
 
     #[test]

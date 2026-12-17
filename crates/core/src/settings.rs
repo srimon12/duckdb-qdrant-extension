@@ -6,8 +6,7 @@
 //! by `current_setting` or written to an error message.
 
 use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
 
 use duckdb_neo::{
@@ -24,50 +23,82 @@ use crate::client::Endpoint;
 use crate::types::{DEFAULT_TIMEOUT_SECS, DEFAULT_URL};
 
 const KEY_PREFIX: &str = "qdrant-key-redacted:";
-static NEXT_KEY_ID: AtomicU64 = AtomicU64::new(1);
-static KEYS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// Distinct keys kept in the process-local registry. Reusing a key or its token
+/// does not consume a slot; exceeding the limit returns a clear error instead of
+/// growing memory without bound.
+const MAX_KEYS: usize = 1024;
+static KEYS: OnceLock<Mutex<KeyStore>> = OnceLock::new();
 
-fn keys() -> &'static Mutex<HashMap<String, String>> {
-    KEYS.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct KeyStore {
+    next_id: u64,
+    token_to_key: HashMap<String, String>,
+    key_to_token: HashMap<String, String>,
 }
 
-fn redact_key(raw: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
+impl KeyStore {
+    fn redact(&mut self, raw: &str, max_keys: usize) -> std::result::Result<String, String> {
+        if raw.is_empty() {
+            return Ok(String::new());
+        }
+        if let Some(token) = self.key_to_token.get(raw) {
+            return Ok(token.clone());
+        }
+        if raw.starts_with(KEY_PREFIX) && self.token_to_key.contains_key(raw) {
+            return Ok(raw.to_string());
+        }
+        if self.token_to_key.len() >= max_keys {
+            return Err(format!(
+                "too many distinct qdrant api keys in this process (limit {max_keys}); restart or reuse a key"
+            ));
+        }
+        let mut id = self.next_id.max(1);
+        let token = loop {
+            let candidate = format!("{KEY_PREFIX}{id}");
+            id += 1;
+            if !self.token_to_key.contains_key(&candidate)
+                && !self.key_to_token.contains_key(&candidate)
+            {
+                break candidate;
+            }
+        };
+        self.next_id = id;
+        self.token_to_key.insert(token.clone(), raw.to_string());
+        self.key_to_token.insert(raw.to_string(), token.clone());
+        Ok(token)
     }
-    let Ok(mut registry) = keys().lock() else {
-        return format!("{KEY_PREFIX}unavailable");
-    };
-    if raw.starts_with(KEY_PREFIX)
-        && let Some(existing) = registry.get(raw)
-        && existing == raw
-    {
-        return raw.to_string();
+
+    fn resolve(&self, text: &str) -> std::result::Result<Option<String>, String> {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if !text.starts_with(KEY_PREFIX) {
+            return Ok(Some(text.to_string()));
+        }
+        self.token_to_key
+            .get(text)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| "unknown qdrant api key token; set qdrant_api_key again".to_string())
     }
-    if raw.starts_with(KEY_PREFIX) && registry.contains_key(raw) {
-        return raw.to_string();
-    }
-    let id = NEXT_KEY_ID.fetch_add(1, Ordering::Relaxed);
-    let token = format!("{KEY_PREFIX}{id}");
-    registry.insert(token.clone(), raw.to_string());
-    token
+}
+
+fn keys() -> &'static Mutex<KeyStore> {
+    KEYS.get_or_init(|| Mutex::new(KeyStore::default()))
+}
+
+fn redact_key(raw: &str) -> std::result::Result<String, String> {
+    keys()
+        .lock()
+        .map_err(|_| "qdrant api key registry lock poisoned".to_string())?
+        .redact(raw, MAX_KEYS)
 }
 
 fn resolve_key(text: &str) -> std::result::Result<Option<String>, String> {
-    if text.is_empty() {
-        return Ok(None);
-    }
-    if !text.starts_with(KEY_PREFIX) {
-        return Ok(Some(text.to_string()));
-    }
-    let registry = keys()
+    keys()
         .lock()
-        .map_err(|_| "qdrant api key registry lock poisoned".to_string())?;
-    registry
-        .get(text)
-        .cloned()
-        .map(Some)
-        .ok_or_else(|| "unknown qdrant api key token; set qdrant_api_key again".to_string())
+        .map_err(|_| "qdrant api key registry lock poisoned".to_string())?
+        .resolve(text)
 }
 
 struct AcceptUrl;
@@ -106,7 +137,7 @@ impl CustomOptionCallbacks for AcceptKey {
         _is_reset: bool,
     ) -> Result<Value> {
         let text = String::from_value(&value)?.unwrap_or_default();
-        let token = redact_key(&text);
+        let token = redact_key(&text).map_err(Error::invalid_input)?;
         token.value(_context)
     }
 }
@@ -219,8 +250,12 @@ impl CustomOptionCallbacks for AcceptCount {
 pub fn register(extension: &Extension) -> Result<()> {
     let url_default = std::env::var("QDRANT_URL").unwrap_or_else(|_| DEFAULT_URL.to_string());
     validate_url(&url_default).map_err(Error::invalid_input)?;
-    let key_default = redact_key(&std::env::var("QDRANT_API_KEY").unwrap_or_default());
-    let hosts_default = std::env::var("QDRANT_ALLOWED_HOSTS").unwrap_or_default();
+    let key_default = redact_key(&std::env::var("QDRANT_API_KEY").unwrap_or_default())
+        .map_err(Error::invalid_input)?;
+    let hosts_default = std::env::var("QDRANT_ALLOW_HOSTS")
+        .or_else(|_| std::env::var("QDRANT_ALLOWED_HOSTS"))
+        .unwrap_or_default();
+    validate_allow_hosts(&hosts_default).map_err(Error::invalid_input)?;
     let ca_default = std::env::var("QDRANT_CA_CERT_PATH").unwrap_or_default();
     let proxy_default = std::env::var("QDRANT_PROXY").unwrap_or_default();
     validate_proxy(&proxy_default).map_err(Error::invalid_input)?;
@@ -364,6 +399,9 @@ pub fn validate_url(text: &str) -> std::result::Result<Url, String> {
     if url.host_str().is_none_or(str::is_empty) {
         return Err("qdrant_url needs a host".to_string());
     }
+    if url.port() == Some(0) {
+        return Err("qdrant_url port must be between 1 and 65535".to_string());
+    }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("qdrant_url must not contain credentials".to_string());
     }
@@ -376,22 +414,141 @@ pub fn validate_url(text: &str) -> std::result::Result<Url, String> {
     Ok(url)
 }
 
-fn validate_allow_hosts(text: &str) -> std::result::Result<(), String> {
-    for entry in text.split(',') {
-        let entry = entry.trim();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HostPattern {
+    wildcard: bool,
+    host: String,
+    port: Option<u16>,
+}
+
+fn parse_port(text: &str, entry: &str) -> std::result::Result<u16, String> {
+    let port = text
+        .parse::<u16>()
+        .map_err(|_| format!("invalid port in qdrant_allow_hosts entry: {entry}"))?;
+    if port == 0 {
+        return Err(format!("invalid port in qdrant_allow_hosts entry: {entry}"));
+    }
+    Ok(port)
+}
+
+/// Normalize an IP or domain host: lowercase, strip brackets and a trailing
+/// root dot, and apply IDNA through the URL parser. Empty or invalid hosts fail.
+fn normalized_host(host: &str) -> std::result::Result<String, String> {
+    let host = host.trim_matches(['[', ']']);
+    if host.is_empty() {
+        return Err("host is empty".to_string());
+    }
+    if let Ok(ip) = host.parse::<Ipv6Addr>() {
+        return Ok(ip.to_string());
+    }
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        return Ok(ip.to_string());
+    }
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return Err("host is empty".to_string());
+    }
+    let parsed =
+        Url::parse(&format!("http://{trimmed}")).map_err(|_| format!("invalid host {host}"))?;
+    if parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(format!("invalid host {host}"));
+    }
+    let normalized = parsed
+        .host_str()
+        .ok_or_else(|| format!("invalid host {host}"))?;
+    Ok(normalized
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase())
+}
+
+fn normalized_url_host(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    normalized_host(host).unwrap_or_else(|_| {
+        host.trim_matches(['[', ']'])
+            .trim_end_matches('.')
+            .to_ascii_lowercase()
+    })
+}
+
+fn parse_allow_hosts(text: &str) -> std::result::Result<Vec<HostPattern>, String> {
+    let mut patterns = Vec::new();
+    for raw_entry in text.split(',') {
+        let entry = raw_entry.trim();
         if entry.is_empty() {
             continue;
         }
-        if entry.chars().any(|ch| ch.is_whitespace() || ch == '/') {
+        if entry
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '/' | '@' | '?' | '#' | '\\'))
+        {
             return Err(format!("invalid qdrant_allow_hosts entry: {entry}"));
         }
+        let (wildcard, rest) = if let Some(suffix) = entry.strip_prefix("*.") {
+            (true, suffix)
+        } else if entry.contains('*') {
+            return Err(format!("invalid qdrant_allow_hosts entry: {entry}"));
+        } else {
+            (false, entry)
+        };
+        if rest.is_empty() {
+            return Err(format!("invalid qdrant_allow_hosts entry: {entry}"));
+        }
+        let (host_part, port) = if rest.starts_with('[') {
+            let Some(end) = rest.find(']') else {
+                return Err(format!("invalid qdrant_allow_hosts entry: {entry}"));
+            };
+            let after = &rest[end + 1..];
+            let port = if after.is_empty() {
+                None
+            } else if let Some(port_text) = after.strip_prefix(':') {
+                Some(parse_port(port_text, entry)?)
+            } else {
+                return Err(format!("invalid qdrant_allow_hosts entry: {entry}"));
+            };
+            (rest[1..end].to_string(), port)
+        } else if rest.parse::<Ipv6Addr>().is_ok() {
+            (rest.to_string(), None)
+        } else if let Some((host, port_text)) = rest.rsplit_once(':') {
+            if host.is_empty() || host.contains(':') {
+                return Err(format!("invalid qdrant_allow_hosts entry: {entry}"));
+            }
+            (host.to_string(), Some(parse_port(port_text, entry)?))
+        } else {
+            (rest.to_string(), None)
+        };
+        let host = normalized_host(&host_part)
+            .map_err(|_| format!("invalid qdrant_allow_hosts entry: {entry}"))?;
+        if wildcard && host.parse::<IpAddr>().is_ok() {
+            return Err(format!(
+                "wildcard qdrant_allow_hosts entry must name a domain: {entry}"
+            ));
+        }
+        patterns.push(HostPattern {
+            wildcard,
+            host,
+            port,
+        });
     }
-    Ok(())
+    Ok(patterns)
+}
+
+fn validate_allow_hosts(text: &str) -> std::result::Result<(), String> {
+    parse_allow_hosts(text).map(|_| ())
 }
 
 pub fn validate_proxy(text: &str) -> std::result::Result<(), String> {
     if text.trim().is_empty() {
         return Ok(());
+    }
+    if text != text.trim() {
+        return Err("qdrant_proxy must not have leading or trailing whitespace".to_string());
     }
     let url = Url::parse(text).map_err(|err| format!("invalid qdrant_proxy URL: {err}"))?;
     if url.scheme() != "http" {
@@ -399,6 +556,9 @@ pub fn validate_proxy(text: &str) -> std::result::Result<(), String> {
     }
     if url.host_str().is_none_or(str::is_empty) {
         return Err("qdrant_proxy needs a host".to_string());
+    }
+    if url.port() == Some(0) {
+        return Err("qdrant_proxy port must be between 1 and 65535".to_string());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("qdrant_proxy credentials are not supported".to_string());
@@ -413,38 +573,21 @@ pub fn validate_proxy(text: &str) -> std::result::Result<(), String> {
 }
 
 fn host_allowed(url: &Url, allow_hosts: &str) -> bool {
-    let patterns: Vec<&str> = allow_hosts
-        .split(',')
-        .map(str::trim)
-        .filter(|entry| !entry.is_empty())
-        .collect();
+    let Ok(patterns) = parse_allow_hosts(allow_hosts) else {
+        return false;
+    };
     if patterns.is_empty() {
         return true;
     }
-    let host = url
-        .host_str()
-        .unwrap_or_default()
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase();
+    let host = normalized_url_host(url);
     let port = url.port_or_known_default();
     patterns.into_iter().any(|pattern| {
-        let pattern = pattern.to_ascii_lowercase();
-        if pattern == "*" {
-            return true;
-        }
-        if let Some(suffix) = pattern.strip_prefix("*.") {
-            return host.ends_with(&format!(".{suffix}"));
-        }
-        let (pattern_host, pattern_port) = match pattern.rsplit_once(':') {
-            Some((host, port)) if !host.contains(':') => {
-                (host.to_string(), port.parse::<u16>().ok())
-            }
-            _ => (pattern.clone(), None),
+        let host_matches = if pattern.wildcard {
+            host.ends_with(&format!(".{}", pattern.host))
+        } else {
+            host == pattern.host
         };
-        if pattern_host.trim_matches(['[', ']']) != host {
-            return false;
-        }
-        pattern_port.is_none_or(|wanted| Some(wanted) == port)
+        host_matches && pattern.port.is_none_or(|wanted| Some(wanted) == port)
     })
 }
 
@@ -452,11 +595,37 @@ fn is_loopback(url: &Url) -> bool {
     let Some(host) = url.host_str() else {
         return false;
     };
-    let host = host.trim_matches(['[', ']']);
-    host.eq_ignore_ascii_case("localhost")
+    let host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    host == "localhost"
         || host
             .parse::<IpAddr>()
             .is_ok_and(|address| address.is_loopback())
+}
+
+fn validate_ca_bundle(path: &str) -> std::result::Result<(), String> {
+    use rustls::pki_types::pem::PemObject;
+    let bytes = std::fs::read(path)
+        .map_err(|err| format!("cannot read qdrant_ca_cert_path {path}: {err}"))?;
+    let certs = rustls::pki_types::CertificateDer::pem_reader_iter(&mut std::io::Cursor::new(
+        bytes.as_slice(),
+    ))
+    .collect::<std::result::Result<Vec<_>, _>>()
+    .map_err(|err| format!("qdrant_ca_cert_path {path} is not valid PEM: {err}"))?;
+    if certs.is_empty() {
+        return Err(format!(
+            "qdrant_ca_cert_path {path} contains no PEM CERTIFICATE block"
+        ));
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in certs {
+        roots.add(cert).map_err(|err| {
+            format!("qdrant_ca_cert_path {path} contains an invalid certificate: {err}")
+        })?;
+    }
+    Ok(())
 }
 
 pub fn endpoint(
@@ -510,11 +679,7 @@ pub fn endpoint(
         .trim()
         .to_string();
     if !ca_cert_path.is_empty() && url.scheme() == "https" {
-        std::fs::metadata(&ca_cert_path).map_err(|err| {
-            Error::invalid_input(format!(
-                "cannot read qdrant_ca_cert_path {ca_cert_path}: {err}"
-            ))
-        })?;
+        validate_ca_bundle(&ca_cert_path).map_err(Error::invalid_input)?;
     }
     let proxy = setting_string(context, "qdrant_proxy")?.trim().to_string();
     if !proxy.is_empty() {
@@ -579,44 +744,229 @@ mod tests {
     fn url_validation_rejects_unsafe_shapes() {
         assert!(validate_url("http://localhost:6334").is_ok());
         assert!(validate_url("https://example.com:6334").is_ok());
+        assert!(validate_url("HTTP://LOCALHOST:6334").is_ok());
+        assert!(validate_url("http://[::1]:6334").is_ok());
         assert!(validate_url("ftp://example.com").is_err());
         assert!(validate_url("http://user:pass@example.com:6334").is_err());
         assert!(validate_url("http://example.com:6334?x=1").is_err());
+        assert!(validate_url("http://example.com:6334#frag").is_err());
         assert!(validate_url("http://example.com:6334/path").is_err());
+        assert!(validate_url("http://example.com:0").is_err());
+        assert!(validate_url(" http://localhost:6334").is_err());
         assert!(validate_url("").is_err());
     }
 
     #[test]
-    fn allowlist_matches_host_port_and_wildcards() {
+    fn allowlist_matches_host_port_wildcards_ipv6_and_idn() {
         let url = validate_url("https://db.example.com:6334").unwrap();
         assert!(host_allowed(&url, ""));
         assert!(host_allowed(&url, "db.example.com"));
-        assert!(host_allowed(&url, "db.example.com:6334"));
+        assert!(host_allowed(&url, "DB.EXAMPLE.COM:6334"));
         assert!(host_allowed(&url, "*.example.com"));
+        assert!(host_allowed(&url, "*.example.com:6334"));
+        assert!(!host_allowed(&url, "*.example.com:6333"));
         assert!(!host_allowed(&url, "other.example.com"));
         assert!(!host_allowed(&url, "db.example.com:6333"));
+        assert!(!host_allowed(&url, "example.com"));
+
+        let trailing = validate_url("https://db.example.com.:6334").unwrap();
+        assert!(host_allowed(&trailing, "db.example.com"));
+        assert!(host_allowed(&trailing, "db.example.com:6334"));
+        assert!(host_allowed(&trailing, "*.example.com"));
+
+        let ipv6 = validate_url("https://[::1]:6334").unwrap();
+        assert!(host_allowed(&ipv6, "[::1]:6334"));
+        assert!(host_allowed(&ipv6, "[0:0:0:0:0:0:0:1]:6334"));
+        assert!(host_allowed(&ipv6, "::1"));
+        assert!(!host_allowed(&ipv6, "[::1]:6333"));
+
+        let idn = validate_url("https://münchen.example:6334").unwrap();
+        assert!(host_allowed(&idn, "xn--mnchen-3ya.example"));
+        assert!(host_allowed(&idn, "MÜNCHEN.example:6334"));
+        assert!(!host_allowed(&idn, "*.other.example"));
+
+        assert!(!host_allowed(&url, "db.example.com:notaport"));
+        assert!(!host_allowed(&url, "*"));
+        assert!(!host_allowed(&url, "db.example.com, bad:port"));
+    }
+
+    #[test]
+    fn allowlist_validation_rejects_bad_entries() {
+        assert!(validate_allow_hosts("").is_ok());
+        assert!(validate_allow_hosts("localhost, db.example.com:6334, *.example.com").is_ok());
+        assert!(validate_allow_hosts("[::1]:6334").is_ok());
+        assert!(validate_allow_hosts("host:notaport").is_err());
+        assert!(validate_allow_hosts("host:0").is_err());
+        assert!(validate_allow_hosts("host:99999").is_err());
+        assert!(validate_allow_hosts(":6334").is_err());
+        assert!(validate_allow_hosts("*").is_err());
+        assert!(validate_allow_hosts("*.example.com:bad").is_err());
+        assert!(validate_allow_hosts("*.127.0.0.1").is_err());
+        assert!(validate_allow_hosts("http://host").is_err());
+        assert!(validate_allow_hosts("user@host").is_err());
+        assert!(validate_allow_hosts("[::1").is_err());
+    }
+
+    #[test]
+    fn proxy_validation_rejects_bad_shapes() {
+        assert!(validate_proxy("http://127.0.0.1:8080").is_ok());
+        assert!(validate_proxy("http://[::1]:8080").is_ok());
+        assert!(validate_proxy("").is_ok());
+        assert!(validate_proxy("https://127.0.0.1:8080").is_err());
+        assert!(validate_proxy("http://user:pass@127.0.0.1:8080").is_err());
+        assert!(validate_proxy("http://127.0.0.1:0").is_err());
+        assert!(validate_proxy("http://127.0.0.1:8080/path").is_err());
+        assert!(validate_proxy("http://127.0.0.1:8080?x=1").is_err());
+        assert!(validate_proxy(" http://127.0.0.1:8080").is_err());
     }
 
     #[test]
     fn loopback_detection() {
         assert!(is_loopback(&validate_url("http://localhost:6334").unwrap()));
+        assert!(is_loopback(
+            &validate_url("http://localhost.:6334").unwrap()
+        ));
         assert!(is_loopback(&validate_url("http://127.0.0.1:6334").unwrap()));
         assert!(is_loopback(&validate_url("http://[::1]:6334").unwrap()));
         assert!(!is_loopback(
             &validate_url("http://example.com:6334").unwrap()
         ));
+        assert!(!is_loopback(&validate_url("http://0.0.0.0:6334").unwrap()));
     }
 
     #[test]
-    fn keys_redact_and_resolve() {
-        let token = redact_key("super-secret");
+    fn keys_redact_resolve_and_reuse_tokens() {
+        let mut store = KeyStore::default();
+        let token = store.redact("super-secret", MAX_KEYS).unwrap();
         assert!(token.starts_with(KEY_PREFIX));
         assert!(!token.contains("super-secret"));
         assert_eq!(
-            resolve_key(&token).unwrap().as_deref(),
+            store.resolve(&token).unwrap().as_deref(),
             Some("super-secret")
         );
-        assert_eq!(resolve_key("plain").unwrap().as_deref(), Some("plain"));
-        assert!(resolve_key("qdrant-key-redacted:999999").is_err());
+        assert_eq!(store.resolve("plain").unwrap().as_deref(), Some("plain"));
+        assert!(store.resolve("qdrant-key-redacted:999999").is_err());
+        // Setting the same key again reuses the token instead of growing the registry.
+        assert_eq!(store.redact("super-secret", MAX_KEYS).unwrap(), token);
+        // Re-setting the opaque token is a no-op.
+        assert_eq!(store.redact(&token, MAX_KEYS).unwrap(), token);
+        // A different key gets a different token.
+        let other = store.redact("another-secret", MAX_KEYS).unwrap();
+        assert_ne!(other, token);
+        assert_eq!(
+            store.resolve(&other).unwrap().as_deref(),
+            Some("another-secret")
+        );
+        assert_eq!(store.redact("", MAX_KEYS).unwrap(), "");
+        assert_eq!(store.resolve("").unwrap(), None);
+    }
+
+    #[test]
+    fn keys_with_reserved_prefix_stay_literal() {
+        let mut store = KeyStore::default();
+        let literal = "qdrant-key-redacted:999";
+        let token = store.redact(literal, MAX_KEYS).unwrap();
+        assert_eq!(store.resolve(&token).unwrap().as_deref(), Some(literal));
+        // Re-setting the literal key still resolves to the literal key.
+        let again = store.redact(literal, MAX_KEYS).unwrap();
+        assert_eq!(store.resolve(&again).unwrap().as_deref(), Some(literal));
+    }
+
+    #[test]
+    fn key_registry_is_bounded() {
+        let mut store = KeyStore::default();
+        assert!(store.redact("key-1", 2).is_ok());
+        assert!(store.redact("key-2", 2).is_ok());
+        let error = store.redact("key-3", 2).unwrap_err();
+        assert!(error.contains("limit 2"), "{error}");
+        // Existing keys still resolve and can be reused.
+        assert!(store.redact("key-1", 2).is_ok());
+        assert!(store.redact("key-2", 2).is_ok());
+    }
+
+    #[test]
+    fn global_key_registry_is_thread_safe() {
+        let mut handles = Vec::new();
+        for index in 0..8 {
+            handles.push(std::thread::spawn(move || {
+                let key = format!("thread-secret-{index}");
+                let token = redact_key(&key).unwrap();
+                let again = redact_key(&key).unwrap();
+                assert_eq!(token, again);
+                assert_eq!(resolve_key(&token).unwrap().as_deref(), Some(key.as_str()));
+                token
+            }));
+        }
+        let tokens: std::collections::HashSet<String> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(tokens.len(), 8);
+    }
+
+    #[test]
+    fn endpoint_debug_redacts_api_key() {
+        let endpoint = Endpoint {
+            url: "http://localhost:6334".to_string(),
+            api_key: Some("super-secret".to_string()),
+            timeout_secs: 30,
+            ca_cert_path: None,
+            proxy: None,
+            max_points: 0,
+            deadline_ms: 0,
+        };
+        let debug = format!("{endpoint:?}");
+        assert!(!debug.contains("super-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+    }
+
+    #[test]
+    fn ca_bundle_must_be_readable_pem() {
+        let dir = std::env::temp_dir().join(format!("qdrant-ca-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.pem");
+        assert!(validate_ca_bundle(missing.to_str().unwrap()).is_err());
+
+        let garbage = dir.join("garbage.pem");
+        std::fs::write(&garbage, b"not a certificate").unwrap();
+        let error = validate_ca_bundle(garbage.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("PEM CERTIFICATE"), "{error}");
+
+        let valid = dir.join("valid.pem");
+        std::fs::write(
+            &valid,
+            r#"-----BEGIN CERTIFICATE-----
+MIIDEzCCAfugAwIBAgIUJMM1HpBubMskHjoEW4rHzbG358owDQYJKoZIhvcNAQEL
+BQAwGTEXMBUGA1UEAwwOcWRyYW50LXRlc3QtY2EwHhcNMjYxMjE3MTA0NjMzWhcN
+MjYxMjE4MTA0NjMzWjAZMRcwFQYDVQQDDA5xZHJhbnQtdGVzdC1jYTCCASIwDQYJ
+KoZIhvcNAQEBBQADggEPADCCAQoCggEBALV4D7p+uGY9nbBO/4ERzPNp7LHt8Ofl
+DNHaVlQoMEYrAYpEHlJWtye2xU3Z2ej7rUSWNLLKJP29SNm97pu2XwUwmzfmJvte
+qQj02pdGOQBnmUB6g7DrfixXO5LStEM6+h94jcFwJghuE8v1HLJlUVO4PrXQ98JD
+ZAdWzG029N3SXqGz+2VS0Eap9Do5jztjmiMUF21KDV/G5KDFNATa/ChqwbIFDuAb
+bXkHwZcRIlezcY527e0HApsFp88/AB29wAZmGBO3h9el5qoIYFSvBabWIqu0qZxD
+vV7tO+Kx0QUt3Vzhb0fnxEb1UlTXMuR/7GVZK3qyT2BDPzgz/ePZ5c8CAwEAAaNT
+MFEwHQYDVR0OBBYEFLWXLIju5y6io97fqBEFH4j3cPYQMB8GA1UdIwQYMBaAFLWX
+LIju5y6io97fqBEFH4j3cPYQMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEL
+BQADggEBAF75KmKVSHM6BFQsigAjErB+mX2HFzg/W/0G37nkYBTJAmqO8H62f8IJ
+6cDp4jn1zX/bKUbelDuKsKhim+uOw81cvzPv/YEaRMQLuSJjSMKJo4LDez2mz58g
+rnji1eHvmWvRLXoaLEB/nekpbQ8Uex2I7y3/EX5XEVctSJdEUiXXjURgLgxC6oWK
+5Dx+q5fzjgbfsJI7xbatDoIi6DwPpZXs0N5zg3lzJBV57NH4yuqBeYFyXNx42beQ
+pspCB5r8/o0mdhDBlQnuTuhdVxFGBXimDajmmKKmiOcWQPTVLgscf8P26zfPCHIr
+waQbCRCmXlrrMWbDUktUmKyRSRHnjik=
+-----END CERTIFICATE-----
+"#,
+        )
+        .unwrap();
+        assert!(validate_ca_bundle(valid.to_str().unwrap()).is_ok());
+
+        let fake_der = dir.join("fake-der.pem");
+        std::fs::write(
+            &fake_der,
+            b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let error = validate_ca_bundle(fake_der.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("invalid certificate"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -194,11 +194,13 @@ before the Unix epoch. `NULL` does not mean the column is missing.
 `qdrant_query`, `qdrant_text`, `qdrant_hybrid`, `qdrant_hybrid_text`,
 `qdrant_batch`, `qdrant_recommend`, `qdrant_discover`, and `qdrant_context`
 accept `filter_sql` (SQL-like payload predicates lowered to Qdrant filters) and
-`hnsw_ef` (dense HNSW beam size) at the end of their named arguments. For typed
-joins and `GROUP BY`, use `qdrant_scan(collection := 'articles', fields := 'title VARCHAR, year BIGINT', limit := 1000)`;
+`hnsw_ef` (dense HNSW beam size; applied to dense legs and ignored by pure BM25
+ranking) at the end of their named arguments. For typed joins and `GROUP BY`,
+use `qdrant_scan(collection := 'articles', fields := 'title VARCHAR, year BIGINT', "limit" := 1000)`;
 it returns `_qdrant_id`, nullable `_qdrant_score`, and typed payload columns with
-projection pushdown. See the [main README](../README.md#settings) for the safety
-settings and the checked `qdrant_raw_query` JSON form.
+projection pushdown and dotted nested payload paths. See the
+[main README](../README.md#settings) for the safety settings and the checked
+`qdrant_raw_query` JSON form.
 
 ## SQL syntax note
 

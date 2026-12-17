@@ -192,7 +192,11 @@ fn parse_request(text: &str) -> std::result::Result<RawRequest, String> {
             if !number.is_finite() {
                 return Err("score_threshold must be finite".to_string());
             }
-            Some(number as f32)
+            let threshold = number as f32;
+            if !threshold.is_finite() {
+                return Err("score_threshold is out of range for f32".to_string());
+            }
+            Some(threshold)
         }
     };
     let mut hnsw_ef = match object.get("hnsw_ef") {
@@ -247,11 +251,17 @@ fn parse_request(text: &str) -> std::result::Result<RawRequest, String> {
                 items
                     .iter()
                     .map(|item| {
-                        item.as_str()
-                            .map(str::to_string)
-                            .ok_or_else(|| "payload_fields entries must be strings".to_string())
+                        let field = item
+                            .as_str()
+                            .ok_or_else(|| "payload_fields entries must be strings".to_string())?;
+                        if field.trim().is_empty() {
+                            return Err(
+                                "payload_fields entries must be non-empty strings".to_string()
+                            );
+                        }
+                        Ok(field.to_string())
                     })
-                    .collect::<std::result::Result<Vec<_>, _>>()?,
+                    .collect::<std::result::Result<Vec<_>, String>>()?,
             ),
             _ => return Err("payload_fields must be a string or string array".to_string()),
         };
@@ -314,6 +324,16 @@ fn parse_query(value: &Value) -> std::result::Result<Query, String> {
                 }
                 let k = optional_weight(object.get("k"), "query.k")?;
                 let b = optional_weight(object.get("b"), "query.b")?;
+                if let Some(k) = k
+                    && k < 0.0
+                {
+                    return Err("query.k must be zero or greater".to_string());
+                }
+                if let Some(b) = b
+                    && !(0.0..=1.0).contains(&b)
+                {
+                    return Err("query.b must be between 0 and 1".to_string());
+                }
                 return Ok(text_query(text, k, b));
             }
             Err("query object must contain text or be a vector array".to_string())
@@ -333,7 +353,25 @@ fn optional_weight(value: Option<&Value>, name: &str) -> std::result::Result<Opt
         return Err(format!("{name} must be finite"));
     }
     let weight = number as f32;
+    if !weight.is_finite() {
+        return Err(format!("{name} is out of range for f32"));
+    }
     Ok((weight != 0.0).then_some(weight))
+}
+
+/// Parse and run one checked raw request. Used by the live tests.
+#[cfg(test)]
+pub(crate) fn run_raw_query(
+    collection: &str,
+    request_text: &str,
+    endpoint: &crate::client::Endpoint,
+) -> std::result::Result<Vec<QueryRow>, String> {
+    let request = parse_request(request_text)?;
+    run_raw(&RawBind {
+        collection: collection.to_string(),
+        request,
+        endpoint: endpoint.clone(),
+    })
 }
 
 fn run_raw(bind: &RawBind) -> std::result::Result<Vec<QueryRow>, String> {
@@ -386,7 +424,7 @@ fn run_raw(bind: &RawBind) -> std::result::Result<Vec<QueryRow>, String> {
     }
     let built: QueryPoints = query.build();
     let qdrant = client(&scope.endpoint)?;
-    let response = retry(|| {
+    let response = retry(deadline_at, || {
         let qdrant = qdrant.clone();
         let built = built.clone();
         async move { qdrant.query(built).await }
@@ -453,5 +491,57 @@ mod tests {
         assert!(parse_request(r#"{"query":[1.0],"limit":1000}"#).is_err());
         assert!(parse_request(r#"{"query":[1.0],"filter":{},"filter_sql":"year=1"}"#).is_err());
         assert!(parse_request(r#"{"query":[1.0],"params":{"hnsw_ef":1},"hnsw_ef":2}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"lookup_from":{"collection":"x"}}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"shard_key":"x"}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"exact":true}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"limit":0}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"offset":-1}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"params":{"hnsw_ef":0}}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"params":{"unknown":true}}"#).is_err());
+        assert!(
+            parse_request(r#"{"query":[1.0],"with_payload":true,"payload_fields":"x"}"#).is_err()
+        );
+        assert!(parse_request(r#"{"query":[1.0],"payload_fields":[""]}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"payload_fields":[1]}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"score_threshold":1e300}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"score_threshold":"x"}"#).is_err());
+        assert!(parse_request(r#"{"query":{"text":"x","k":-1}}"#).is_err());
+        assert!(parse_request(r#"{"query":{"text":"x","b":1.5}}"#).is_err());
+        assert!(parse_request(r#"{"query":{"text":"x","k":1e300}}"#).is_err());
+        assert!(parse_request(r#"{"query":[1e300]}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"using":""}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"params":{"exact":"yes"}}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"params":{"indexed_only":1}}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"filter":"not-an-object"}"#).is_err());
+        assert!(parse_request(r#"{"query":[1.0],"filter_sql":"year = 1; DROP TABLE x"}"#).is_err());
+    }
+
+    #[test]
+    fn parses_valid_raw_variants() {
+        let request = parse_request(
+            r#"{"query":"cashew","using":"body","limit":10,"offset":2,"score_threshold":0.5,"with_payload":false}"#,
+        )
+        .unwrap();
+        assert_eq!(request.limit, 10);
+        assert_eq!(request.offset, Some(2));
+        assert!(!request.with_payload);
+        assert!(matches!(
+            request.query.variant,
+            Some(query::Variant::Text(_))
+        ));
+        let request = parse_request(
+            r#"{"query":[1.0],"params":{"indexed_only":true},"payload_fields":["title","year"]}"#,
+        )
+        .unwrap();
+        assert_eq!(request.indexed_only, Some(true));
+        assert_eq!(
+            request.payload_fields,
+            Some(vec!["title".to_string(), "year".to_string()])
+        );
+        let request = parse_request(
+            r#"{"query":{"text":"granola","b":0.5},"filter":{"must":[]},"with_payload":true}"#,
+        )
+        .unwrap();
+        assert_eq!(request.limit, 10);
     }
 }

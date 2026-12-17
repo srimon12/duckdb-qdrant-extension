@@ -62,9 +62,19 @@ pub fn positive_limit(arguments: &BindArguments<'_>, index: usize, default: i64)
 }
 
 pub fn score_threshold(arguments: &BindArguments<'_>, index: usize) -> Result<Option<f32>> {
-    Ok(optional_f64(arguments, index)?
-        .map(|value| value as f32)
-        .filter(|value| value.is_finite()))
+    let Some(value) = optional_f64(arguments, index)? else {
+        return Ok(None);
+    };
+    if value.is_nan() {
+        return Ok(None);
+    }
+    let threshold = value as f32;
+    if !threshold.is_finite() {
+        return Err(Error::invalid_input(
+            "score_threshold is out of range for f32",
+        ));
+    }
+    Ok(Some(threshold))
 }
 
 /// An explicit HNSW beam size. 0 keeps Qdrant's default.
@@ -78,9 +88,31 @@ pub fn optional_hnsw_ef(arguments: &BindArguments<'_>, index: usize) -> Result<O
 
 /// A BM25 `k` or `b`. `NaN` and 0 mean "send no value", so Qdrant keeps its default.
 pub fn bm25_weight(arguments: &BindArguments<'_>, index: usize) -> Result<Option<f32>> {
-    Ok(optional_f64(arguments, index)?
-        .map(|value| value as f32)
-        .filter(|value| value.is_finite() && *value != 0.0))
+    let Some(value) = optional_f64(arguments, index)? else {
+        return Ok(None);
+    };
+    if value.is_nan() || value == 0.0 {
+        return Ok(None);
+    }
+    let weight = value as f32;
+    if !weight.is_finite() {
+        return Err(Error::invalid_input("BM25 k/b is out of range for f32"));
+    }
+    Ok(Some(weight))
+}
+
+pub fn validate_bm25(k: Option<f32>, b: Option<f32>) -> Result<()> {
+    if let Some(k) = k
+        && k < 0.0
+    {
+        return Err(Error::invalid_input("k must be zero or greater"));
+    }
+    if let Some(b) = b
+        && !(0.0..=1.0).contains(&b)
+    {
+        return Err(Error::invalid_input("b must be between 0 and 1"));
+    }
+    Ok(())
 }
 
 pub fn required_vector(
@@ -125,4 +157,18 @@ fn number_list(
     let value = constant(arguments, index)?
         .ok_or_else(|| Error::invalid_input(format!("{name} is NULL or not constant")))?;
     Ok(<List<f64>>::from_value(&value)?.unwrap_or_default().0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bm25_bounds_are_checked() {
+        assert!(validate_bm25(Some(1.2), Some(0.75)).is_ok());
+        assert!(validate_bm25(None, None).is_ok());
+        assert!(validate_bm25(Some(-1.0), None).is_err());
+        assert!(validate_bm25(None, Some(-0.1)).is_err());
+        assert!(validate_bm25(None, Some(1.1)).is_err());
+    }
 }

@@ -142,6 +142,7 @@ pub fn run_hybrid(
     let request = request.clone();
     // One candidate pool for every page, or the fused order shifts between pages.
     let coverage = request.scope.limit.max(request.prefetch_limit);
+    crate::client::enforce_budget(&request.scope.endpoint, coverage)?;
     run_pages(&request.scope, "qdrant_hybrid", |offset, page| {
         let mut scoped = request.clone();
         scoped.scope.limit = page;
@@ -259,6 +260,7 @@ pub fn run_hybrid_text(
     let request = request.clone();
     // One candidate pool for every page, or the fused order shifts between pages.
     let coverage = request.scope.limit.max(request.prefetch_limit);
+    crate::client::enforce_budget(&request.scope.endpoint, coverage)?;
     run_pages(&request.scope, "qdrant_hybrid_text", |offset, page| {
         let mut scoped = request.clone();
         scoped.scope.limit = page;

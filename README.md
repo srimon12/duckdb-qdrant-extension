@@ -161,7 +161,7 @@ make repo
 
 ## CI
 
-`Main Extension Distribution Pipeline` builds `windows_amd64` and `linux_amd64` on a pull request in reduced CI mode, and also `linux_arm64`, `osx_arm64`, and `windows_amd64_mingw` on `main`. It pins `duckdb/extension-ci-tools` to the same commit as the submodule and builds against DuckDB `v2.0.1`. `Rust checks` runs fmt, clippy, the unit tests, and `scripts/test-signing.sh`. `Signed repository end-to-end` takes the built `linux_amd64` artifact and runs `scripts/test-repository-e2e.sh` with the DuckDB 2.0.1 CLI, covering wrong-key rejection, keyless repository registration, install, load, fingerprint match, and tampered-byte rejection. `Live Qdrant` starts `qdrant/qdrant:v1.20.4` as a service container and runs the live test.
+`Main Extension Distribution Pipeline` builds `windows_amd64` and `linux_amd64` on a pull request in reduced CI mode, and also `linux_arm64`, `osx_arm64`, and `windows_amd64_mingw` on `main`. It pins `duckdb/extension-ci-tools` to the same commit as the submodule and builds against DuckDB `v2.0.1`. `Rust checks` runs fmt, clippy, the unit tests, and `scripts/test-signing.sh`. `Signed repository end-to-end` takes the built `linux_amd64` artifact and runs `scripts/test-repository-e2e.sh` with the DuckDB 2.0.1 CLI, covering wrong-key rejection, keyless repository registration, install, load, fingerprint match, tampered-byte rejection, and bind-time SQL checks for settings validation, API-key redaction, default write denial, raw-request whitelist errors, typed field validation, and the point budget. `Live Qdrant` starts `qdrant/qdrant:v1.20.4` as a service container and runs the live test.
 
 A tag push starting with `v` also runs the `publish` job. It downloads every built platform artifact, signs each one with the `EXTENSION_SIGNING_KEY` secret, builds the repository tree, verifies every signature against `keys/qdrant-release.pub.pem` or `keys/qdrant-reserve.pub.pem`, writes `.nojekyll` and `SHA256SUMS`, and deploys GitHub Pages. No bucket or private key is stored in the repository. Enable Settings -> Pages -> Source: GitHub Actions once before the first tag. Set the repository variable `EXTENSION_REPO_URL` only if a custom domain replaces the default Pages prefix. The signing key secret must match the release or reserve public key; the builder refuses a signature from any other key.
 
@@ -183,11 +183,13 @@ SET qdrant_max_points = 100000;         -- per-call row budget; 0 disables
 SET qdrant_deadline_ms = 0;             -- overall paged-call deadline; 0 disables
 ```
 
-`qdrant_url` and `qdrant_api_key` default to `QDRANT_URL` and `QDRANT_API_KEY` at load. An empty key sends no key. `qdrant_api_key` is redacted: DuckDB stores and returns an opaque `qdrant-key-redacted:<n>` token, and the real key stays in a process-local registry. The extension never writes the key into errors. A key passed as a function argument is still part of your SQL text; prefer the setting.
+`qdrant_url` and `qdrant_api_key` default to `QDRANT_URL` and `QDRANT_API_KEY` at load. `qdrant_allow_hosts` defaults to `QDRANT_ALLOW_HOSTS` (or the older `QDRANT_ALLOWED_HOSTS` alias). `qdrant_allow_insecure_http`, `qdrant_allow_writes`, `qdrant_ca_cert_path`, and `qdrant_proxy` also read `QDRANT_ALLOW_INSECURE_HTTP`, `QDRANT_ALLOW_WRITES`, `QDRANT_CA_CERT_PATH`, and `QDRANT_PROXY` at load. An empty key sends no key.
 
-Endpoint checks reject non-`http(s)` schemes, credentials in the URL, query/fragment/path suffixes, hosts outside a non-empty `qdrant_allow_hosts`, and plaintext `http://` to non-loopback hosts unless `qdrant_allow_insecure_http = true`. `https://` uses native roots plus `qdrant_ca_cert_path` when set (or `QDRANT_CA_CERT_PATH`). `qdrant_proxy` (`QDRANT_PROXY`) routes gRPC over an HTTP CONNECT proxy without credentials; TLS is still negotiated end to end. Writes (`qdrant_upsert`, `qdrant_upsert_one`) fail until `qdrant_allow_writes = true` (or `QDRANT_ALLOW_WRITES=1`).
+`qdrant_api_key` is redacted: DuckDB stores and returns an opaque `qdrant-key-redacted:<n>` token, and the real key stays in a process-local registry. Setting the same key again reuses its token, re-setting the token is a no-op, and the registry is capped at 1024 distinct keys per process. The extension never writes the key into errors, logs, or `current_setting`; per-call `api_key` values are still part of your SQL text, so prefer the setting.
 
-Each paged call checks `qdrant_max_points` before work and `qdrant_deadline_ms` between pages; the per-RPC timeout remains `qdrant_timeout_secs` / `timeout_secs`.
+Endpoint checks reject non-`http(s)` schemes, credentials in the URL, query/fragment/path suffixes, port 0, hosts outside a non-empty `qdrant_allow_hosts`, and plaintext `http://` to non-loopback hosts unless `qdrant_allow_insecure_http = true`. Allowlist entries are `host`, `host:port`, `*.domain`, `*.domain:port`, or bracketed IPv6 (`[::1]:6334`); invalid ports and wildcards outside `*.domain` are rejected when the setting is applied. Hosts are normalized for case, trailing root dot, and IDNA. `https://` uses native roots plus `qdrant_ca_cert_path` when set (a PEM file with a `CERTIFICATE` block; invalid or missing bundles fail before connecting). `qdrant_proxy` (`QDRANT_PROXY`) routes gRPC over an HTTP CONNECT proxy without credentials; TLS is still negotiated end to end by tonic. The custom CA and TLS-over-proxy code paths are checked by configuration and unit tests, but not against a live TLS Qdrant in this repository's test suite, so verify them against your deployment. Writes (`qdrant_upsert`, `qdrant_upsert_one`) fail until `qdrant_allow_writes = true` (or `QDRANT_ALLOW_WRITES=1`).
+
+`qdrant_max_points` (default 100000, 0 disables) is checked at bind time and before paging. `qdrant_deadline_ms` (default 0 disables) bounds the whole call, including each RPC and retry, and is checked between pages. The per-RPC timeout remains `qdrant_timeout_secs` / `timeout_secs`. Rows are fetched into memory up to the point budget in pages of 128, then returned to DuckDB in chunks; a disabled budget removes that memory bound.
 
 DuckDB's C API v2 has no secret-manager registration hook, so `CREATE SECRET ... TYPE qdrant` cannot be added without an upstream API change. It also has no storage/catalog `ATTACH` extension hook, so typed joins use the `qdrant_scan` table function instead of an attached catalog.
 
@@ -230,7 +232,7 @@ SELECT * FROM qdrant_hybrid(
 
 Filters use the Qdrant JSON shape: `must`, `should`, `must_not`, `min_should`, field `match`, field `range`, `has_id`, `is_empty`, `is_null`, `has_vector`, and `nested`. An unknown field is an error. It is not dropped.
 
-`filter_sql` lowers a checked SQL-like expression to the same Qdrant filter, for callers that prefer not to write JSON. Pass either `filter` or `filter_sql`, not both. Supported predicates are `field = value`, `!=`/`<>`, `<`, `<=`, `>`, `>=`, `IN (...)`, `BETWEEN a AND b`, `IS [NOT] NULL`, `IS [NOT] EMPTY`, plus `AND`, `OR`, `NOT`, and parentheses:
+`filter_sql` lowers a checked SQL-like expression to the same Qdrant filter, for callers that prefer not to write JSON. Pass either `filter` or `filter_sql`, not both. Supported predicates are `field = value`, `!=`/`<>`, `<`, `<=`, `>`, `>=`, `IN (...)`, `BETWEEN a AND b`, `IS [NOT] NULL`, `IS [NOT] EMPTY`, plus `AND`, `OR`, `NOT`, and parentheses. Field paths are ASCII identifiers with dots for nested keys; double-quoted field names handle reserved words, dots, or Unicode (`"and" = 1`, `"münchen" = 'x'`). String literals use single quotes and `''` escaping. Malformed paths, unterminated strings, and unknown operators are rejected before any RPC.
 
 ```sql
 SELECT * FROM qdrant_query(
@@ -243,7 +245,9 @@ SELECT * FROM qdrant_query(
 );
 ```
 
-`hnsw_ef` sets the Qdrant search-parameter beam size on dense queries (default 0 keeps the server default). `qdrant_raw_query` is a checked JSON request form for the same controls; it validates keys and types before sending and caps `limit` at 128:
+`hnsw_ef` sets the dense HNSW beam size on nearest queries, dense batch/recommend/discover/context queries, the dense leg of hybrid queries, typed-scan nearest queries, and `qdrant_raw_query` `params.hnsw_ef` (default 0 keeps the server default). Pure BM25 text queries do not use HNSW; the parameter is accepted there for argument symmetry but does not change lexical ranking.
+
+`qdrant_raw_query` is a checked JSON request form for the same controls; it validates keys and types before sending and caps `limit` at 128. The whitelist is intentionally narrow: `query` (vector, text, or `{text,k,b}`), `using`, `filter` or `filter_sql`, `limit`, `offset`, `score_threshold`, `hnsw_ef`, `params` (`hnsw_ef`, `exact`, `indexed_only`), `with_payload`, and `payload_fields`. Arbitrary request fields such as `lookup_from`, `shard_key`, MMR, formula, or recommend/discover objects are rejected. Non-finite or out-of-range floats (including vectors, `k`/`b`, and `score_threshold`) are rejected before the RPC:
 
 ```sql
 SELECT id, score FROM qdrant_raw_query(
@@ -254,7 +258,7 @@ SELECT id, score FROM qdrant_raw_query(
 
 ### Typed scan for joins
 
-`qdrant_scan` returns typed payload columns for joins, `GROUP BY`, and filters. `fields` is `name TYPE, ...` or a JSON object; supported types are `VARCHAR`, `BIGINT`, `DOUBLE`, and `BOOLEAN`. Rows start with `_qdrant_id VARCHAR` and nullable `_qdrant_score DOUBLE` (NULL when scanning without a query vector). Pass a vector in `query` for nearest search, or leave it empty to scroll. Projection pushdown fetches only the payload fields used by the query:
+`qdrant_scan` returns typed payload columns for joins, `GROUP BY`, and filters. `fields` is `name TYPE, ...` or a JSON object; supported types are `VARCHAR`, `BIGINT`, `DOUBLE`, and `BOOLEAN`. Rows start with `_qdrant_id VARCHAR` and nullable `_qdrant_score DOUBLE` (NULL when scanning without a query vector). Pass a vector in `query` for nearest search, or leave it empty to scroll. Field names use dotted paths for nested payload objects (`meta.kind VARCHAR`); select such columns with SQL quotes (`"meta.kind"`). Names are matched case-insensitively for duplicates, and `_qdrant_id`/`_qdrant_score` are reserved. `using`, `score_threshold`, and `hnsw_ef` require a `query` vector; without one they are rejected instead of silently ignored. Projection pushdown fetches only the payload fields used by the query:
 
 ```sql
 SELECT s.year, count(*) AS n
@@ -269,7 +273,20 @@ GROUP BY s.year
 ORDER BY s.year;
 ```
 
-`qdrant_scan` also accepts `using`, `score_threshold`, `hnsw_ef`, `filter`, `filter_sql`, `url`, `api_key`, and `timeout_secs`.
+Nested example:
+
+```sql
+SELECT _qdrant_id, "meta.kind"
+FROM qdrant_scan(
+  collection := 'articles',
+  fields := 'year BIGINT, meta.kind VARCHAR',
+  query := [0.1, 0.2]::DOUBLE[],
+  "using" := 'dense',
+  "limit" := 10
+);
+```
+
+`qdrant_scan` also accepts `using`, `score_threshold`, `hnsw_ef`, `filter`, `filter_sql`, `url`, `api_key`, and `timeout_secs`. BIGINT conversion rejects values outside the signed 64-bit range instead of saturating them.
 
 ### Phase 2
 
@@ -476,7 +493,10 @@ DUCKDB_CLI=/path/to/duckdb bash scripts/test-repository-e2e.sh build/debug/exten
 The live test creates a throwaway collection, runs phase 2, phase 3, BM25,
 `qdrant_batch` dense and text parity against the single-query calls, and
 `qdrant_hybrid_text`, then deletes the collection. It also checks fused paging
-past 128 rows, `hnsw_ef`, and that a batch limit above 128 fails. The
-follow-up SQL smoke test covers token redaction, allowlist and plaintext-http
-rejection, `filter_sql`, `qdrant_scan` projection plus `GROUP BY`, write gating,
-`qdrant_max_points`, checked `qdrant_raw_query`, and an HTTP CONNECT proxy.
+past 128 rows, `hnsw_ef` across dense arms, `filter_sql` lowering,
+`qdrant_raw_query`, typed `qdrant_scan` with nested payload paths and
+projection, the point budget, and that a batch limit above 128 fails. The
+signed repository end-to-end script additionally checks settings validation,
+API-key redaction and token reuse, default write denial, raw-request whitelist
+errors, typed field validation, and bind-time budget errors with a real DuckDB
+2.0.1 CLI, using a temporary home directory so it leaves no state behind.

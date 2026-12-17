@@ -1104,6 +1104,7 @@ dependencies = [
  "duckdb-neo",
  "hyper-util",
  "qdrant-client",
+ "rustls",
  "serde_json",
  "tokio",
  "tonic",

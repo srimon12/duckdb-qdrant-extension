@@ -29,7 +29,7 @@ use crate::args::{
     failure, invalid, optional_hnsw_ef, optional_string, optional_vector, positive_limit,
     required_string, score_threshold,
 };
-use crate::client::{check_deadline, deadline, enforce_budget};
+use crate::client::enforce_budget;
 use crate::run::run_pages;
 use crate::scroll::{ScrollRequest, run_scroll};
 use crate::settings::{endpoint, with_payload};
@@ -38,7 +38,7 @@ use crate::types::{QueryRequest, Scope, nearest_page, parse_scope_filter};
 const DEFAULT_SCAN_LIMIT: i64 = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FieldKind {
+pub(crate) enum FieldKind {
     String,
     BigInt,
     Double,
@@ -60,12 +60,12 @@ impl FieldKind {
 }
 
 #[derive(Clone, Debug)]
-struct FieldSpec {
-    name: String,
-    kind: FieldKind,
+pub(crate) struct FieldSpec {
+    pub(crate) name: String,
+    pub(crate) kind: FieldKind,
 }
 
-fn parse_fields(text: &str) -> std::result::Result<Vec<FieldSpec>, String> {
+pub(crate) fn parse_fields(text: &str) -> std::result::Result<Vec<FieldSpec>, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(
@@ -110,10 +110,10 @@ fn parse_fields(text: &str) -> std::result::Result<Vec<FieldSpec>, String> {
     let mut fields = Vec::with_capacity(entries.len());
     for (name, kind) in entries {
         validate_name(&name)?;
-        if name == "_qdrant_id" || name == "_qdrant_score" {
+        if name.eq_ignore_ascii_case("_qdrant_id") || name.eq_ignore_ascii_case("_qdrant_score") {
             return Err(format!("field name {name} is reserved"));
         }
-        if !seen.insert(name.clone()) {
+        if !seen.insert(name.to_ascii_lowercase()) {
             return Err(format!("field name {name} appears more than once"));
         }
         fields.push(FieldSpec {
@@ -125,31 +125,36 @@ fn parse_fields(text: &str) -> std::result::Result<Vec<FieldSpec>, String> {
 }
 
 fn validate_name(name: &str) -> std::result::Result<(), String> {
-    let mut chars = name.chars();
-    let Some(first) = chars.next() else {
+    if name.is_empty() {
         return Err("field name is empty".to_string());
-    };
-    if !(first.is_ascii_alphabetic() || first == '_')
-        || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-    {
-        return Err(format!(
-            "field name {name:?} must use ASCII letters, digits, and underscores"
-        ));
+    }
+    for segment in name.split('.') {
+        let mut chars = segment.chars();
+        let Some(first) = chars.next() else {
+            return Err(format!("field name {name:?} has an empty path segment"));
+        };
+        if !(first.is_ascii_alphabetic() || first == '_')
+            || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return Err(format!(
+                "field name {name:?} must use ASCII letters, digits, underscores, and dots between path segments"
+            ));
+        }
     }
     Ok(())
 }
 
 #[derive(Clone)]
-struct TypedScanBind {
-    fields: Vec<FieldSpec>,
-    query: Option<Vec<f32>>,
-    scope: Scope,
+pub(crate) struct TypedScanBind {
+    pub(crate) fields: Vec<FieldSpec>,
+    pub(crate) query: Option<Vec<f32>>,
+    pub(crate) scope: Scope,
 }
 
-struct TypedRow {
-    id: String,
-    score: Option<f64>,
-    payload: Map<String, Value>,
+pub(crate) struct TypedRow {
+    pub(crate) id: String,
+    pub(crate) score: Option<f64>,
+    pub(crate) payload: Map<String, Value>,
 }
 
 struct TypedState {
@@ -234,6 +239,13 @@ impl TableFunctionCallbacks for TypedScanTable {
             )?,
         };
         crate::client::enforce_budget(&scope.endpoint, scope.limit).map_err(invalid)?;
+        if query.is_none()
+            && (scope.using.is_some() || scope.score_threshold.is_some() || scope.hnsw_ef.is_some())
+        {
+            return Err(Error::invalid_input(
+                "using, score_threshold, and hnsw_ef need a query vector in qdrant_scan",
+            ));
+        }
         Ok(TypedScanBind {
             fields,
             query,
@@ -311,6 +323,18 @@ impl TableFunctionCallbacks for TypedScanTable {
     }
 }
 
+fn payload_value<'a>(payload: &'a Map<String, Value>, path: &str) -> Option<&'a Value> {
+    let mut segments = path.split('.');
+    let mut current = payload.get(segments.next()?)?;
+    for segment in segments {
+        current = match current {
+            Value::Object(object) => object.get(segment)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
+
 fn write_typed_column(
     output: &mut DataChunk<'_>,
     output_index: usize,
@@ -324,7 +348,10 @@ fn write_typed_column(
             let mut writer = column.writer()?;
             let mut values = Vec::with_capacity(rows.len());
             for row in rows {
-                values.push(payload_string(row.payload.get(&field.name), &field.name)?);
+                values.push(payload_string(
+                    payload_value(&row.payload, &field.name),
+                    &field.name,
+                )?);
             }
             for (index, value) in values.iter().enumerate() {
                 writer.set_option(index, value.as_deref())?;
@@ -336,7 +363,10 @@ fn write_typed_column(
             let mut writer = column.writer()?;
             let mut values = Vec::with_capacity(rows.len());
             for row in rows {
-                values.push(payload_i64(row.payload.get(&field.name), &field.name)?);
+                values.push(payload_i64(
+                    payload_value(&row.payload, &field.name),
+                    &field.name,
+                )?);
             }
             for (index, value) in values.iter().enumerate() {
                 writer.set_option(index, value.as_ref())?;
@@ -348,7 +378,10 @@ fn write_typed_column(
             let mut writer = column.writer()?;
             let mut values = Vec::with_capacity(rows.len());
             for row in rows {
-                values.push(payload_f64(row.payload.get(&field.name), &field.name)?);
+                values.push(payload_f64(
+                    payload_value(&row.payload, &field.name),
+                    &field.name,
+                )?);
             }
             for (index, value) in values.iter().enumerate() {
                 writer.set_option(index, value.as_ref())?;
@@ -360,7 +393,10 @@ fn write_typed_column(
             let mut writer = column.writer()?;
             let mut values = Vec::with_capacity(rows.len());
             for row in rows {
-                values.push(payload_bool(row.payload.get(&field.name), &field.name)?);
+                values.push(payload_bool(
+                    payload_value(&row.payload, &field.name),
+                    &field.name,
+                )?);
             }
             for (index, value) in values.iter().enumerate() {
                 writer.set_option(index, value.as_ref())?;
@@ -393,8 +429,7 @@ fn payload_i64(value: Option<&Value>, field: &str) -> Result<Option<i64>> {
             if let Some(number) = number.as_f64()
                 && number.is_finite()
                 && number.fract() == 0.0
-                && number >= i64::MIN as f64
-                && number <= i64::MAX as f64
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&number)
             {
                 return Ok(Some(number as i64));
             }
@@ -436,14 +471,13 @@ fn payload_bool(value: Option<&Value>, field: &str) -> Result<Option<bool>> {
     }
 }
 
-fn run_typed(
+pub(crate) fn run_typed(
     bind: &TypedScanBind,
     payload_fields: &[String],
 ) -> std::result::Result<Vec<TypedRow>, String> {
     let mut scope = bind.scope.clone();
     scope.payload_fields = Some(payload_fields.to_vec());
     enforce_budget(&scope.endpoint, scope.limit)?;
-    let deadline_at = deadline(&scope.endpoint);
     if let Some(vector) = &bind.query {
         let request = QueryRequest {
             scope: scope.clone(),
@@ -463,7 +497,6 @@ fn run_typed(
             })
             .collect()
     } else {
-        check_deadline(deadline_at)?;
         let rows = run_scroll(&ScrollRequest {
             scope,
             offset: None,
@@ -540,9 +573,34 @@ mod tests {
         let json = parse_fields(r#"{"title":"TEXT","year":"INTEGER"}"#).unwrap();
         assert_eq!(json.len(), 2);
         assert!(parse_fields("year BIGINT, year DOUBLE").is_err());
+        assert!(parse_fields("year BIGINT, YEAR DOUBLE").is_err());
         assert!(parse_fields("_qdrant_id VARCHAR").is_err());
+        assert!(parse_fields("_QDRANT_ID VARCHAR").is_err());
+        assert!(parse_fields("_Qdrant_Score DOUBLE").is_err());
         assert!(parse_fields("bad-name VARCHAR").is_err());
+        assert!(parse_fields("a..b VARCHAR").is_err());
+        assert!(parse_fields("a. VARCHAR").is_err());
+        assert!(parse_fields(".a VARCHAR").is_err());
         assert!(parse_fields("year JSON").is_err());
+        let nested = parse_fields("meta.kind VARCHAR, meta.score DOUBLE").unwrap();
+        assert_eq!(nested[0].name, "meta.kind");
+        let nested_json = parse_fields(r#"{"meta.kind":"TEXT"}"#).unwrap();
+        assert_eq!(nested_json[0].name, "meta.kind");
+    }
+
+    #[test]
+    fn nested_payload_paths_are_extracted() {
+        let payload: Map<String, Value> =
+            serde_json::from_str(r#"{"meta":{"kind":"snack","score":2},"top":1}"#).unwrap();
+        assert_eq!(
+            payload_value(&payload, "meta.kind"),
+            Some(&Value::from("snack"))
+        );
+        assert_eq!(payload_value(&payload, "meta.score"), Some(&Value::from(2)));
+        assert_eq!(payload_value(&payload, "top"), Some(&Value::from(1)));
+        assert_eq!(payload_value(&payload, "meta.missing"), None);
+        assert_eq!(payload_value(&payload, "top.deep"), None);
+        assert_eq!(payload_value(&payload, "missing"), None);
     }
 
     #[test]
@@ -567,5 +625,19 @@ mod tests {
         );
         assert!(payload_bool(Some(&Value::from(1)), "ok").is_err());
         assert_eq!(payload_string(None, "title").unwrap(), None);
+        assert_eq!(
+            payload_i64(Some(&Value::from(i64::MAX)), "big").unwrap(),
+            Some(i64::MAX)
+        );
+        assert_eq!(
+            payload_i64(Some(&Value::from(i64::MIN)), "big").unwrap(),
+            Some(i64::MIN)
+        );
+        // 2^63 does not fit in i64 and must not silently saturate to i64::MAX.
+        let too_big: Value = serde_json::from_str("9223372036854775808").unwrap();
+        assert!(payload_i64(Some(&too_big), "big").is_err());
+        let too_small: Value = serde_json::from_str("-1e19").unwrap();
+        assert!(payload_i64(Some(&too_small), "big").is_err());
+        assert!(payload_i64(Some(&Value::from(42.5)), "big").is_err());
     }
 }

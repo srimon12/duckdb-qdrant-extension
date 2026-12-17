@@ -24,7 +24,7 @@ use qdrant_client::qdrant::{PointStruct, UpdateStatus, UpsertPointsBuilder};
 use crate::CATEGORY;
 use crate::args::{failure, invalid, optional_string, required_string, string_list};
 use crate::client::Endpoint;
-use crate::client::{client, retry};
+use crate::client::{check_deadline, client, deadline, retry};
 use crate::emit::Fetched;
 use crate::error::context;
 use crate::settings::{endpoint, require_writes};
@@ -174,16 +174,19 @@ pub fn upsert_batch(bind: &UpsertBind) -> std::result::Result<String, String> {
         .zip(bind.payloads.iter())
         .map(|((id, vector), payload)| point(id, vector, payload, bind.using.as_deref()))
         .collect::<std::result::Result<Vec<_>, String>>()?;
+    let deadline_at = deadline(&bind.endpoint);
+    check_deadline(deadline_at)?;
     let qdrant = client(&bind.endpoint)?;
     let request = UpsertPointsBuilder::new(bind.collection.clone(), points)
         .wait(true)
         .build();
-    let response = retry(|| {
+    let response = retry(deadline_at, || {
         let qdrant = qdrant.clone();
         let request = request.clone();
         async move { qdrant.upsert_points(request).await }
     })
     .map_err(|err| context("qdrant_upsert", &bind.collection, err))?;
+    check_deadline(deadline_at)?;
     Ok(response
         .result
         .and_then(|result| UpdateStatus::try_from(result.status).ok())
