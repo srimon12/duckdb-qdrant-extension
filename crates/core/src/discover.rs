@@ -4,9 +4,9 @@ use std::sync::Mutex;
 
 use duckdb_neo::{
     Result,
-    bind_arguments::BindArgument,
+    bind_arguments::BindArguments,
     connection::Context,
-    data_chunk::DataChunkRef,
+    data_chunk::DataChunk,
     error::Error,
     extension::Extension,
     signature::{FunctionDocumentationBuilder, FunctionParameter, SignatureBuilder},
@@ -34,27 +34,17 @@ impl TableFunctionCallbacks for DiscoverTable {
 
     fn init_global_state(
         &self,
-        _bind_data: &Self::BindData,
         _context: &Context,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<(Option<Self::GlobalState>, Option<usize>)> {
-        Ok((Some(Mutex::new(Fetched::new())), Some(1)))
-    }
-
-    fn init_local_state(
-        &self,
         _bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _context: &Context,
         _column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::LocalState>> {
-        Ok(None)
+    ) -> Result<Option<Self::GlobalState>> {
+        Ok(Some(Mutex::new(Fetched::new())))
     }
 
     fn bind(
         &self,
         context: &Context,
-        arguments: Vec<BindArgument>,
+        arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
         declare_scored(context, bind_handle)?;
@@ -63,14 +53,14 @@ impl TableFunctionCallbacks for DiscoverTable {
 
     fn exec(
         &self,
-        bind_data: &Self::BindData,
-        global_state: Option<&Self::GlobalState>,
-        _local_state: Option<&mut Self::LocalState>,
         _context: &Context,
-        mut output: DataChunkRef<'_>,
+        bind_data: &Self::BindData,
+        _local_state: Option<&mut Self::LocalState>,
+        global_state: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
-        scan_discover("qdrant_discover", bind_data, global_state, &mut output)
+        scan_discover("qdrant_discover", bind_data, global_state, output)
     }
 }
 
@@ -81,27 +71,17 @@ impl TableFunctionCallbacks for ContextTable {
 
     fn init_global_state(
         &self,
-        _bind_data: &Self::BindData,
         _context: &Context,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<(Option<Self::GlobalState>, Option<usize>)> {
-        Ok((Some(Mutex::new(Fetched::new())), Some(1)))
-    }
-
-    fn init_local_state(
-        &self,
         _bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _context: &Context,
         _column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::LocalState>> {
-        Ok(None)
+    ) -> Result<Option<Self::GlobalState>> {
+        Ok(Some(Mutex::new(Fetched::new())))
     }
 
     fn bind(
         &self,
         context: &Context,
-        arguments: Vec<BindArgument>,
+        arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
         declare_scored(context, bind_handle)?;
@@ -118,20 +98,20 @@ impl TableFunctionCallbacks for ContextTable {
 
     fn exec(
         &self,
-        bind_data: &Self::BindData,
-        global_state: Option<&Self::GlobalState>,
-        _local_state: Option<&mut Self::LocalState>,
         _context: &Context,
-        mut output: DataChunkRef<'_>,
+        bind_data: &Self::BindData,
+        _local_state: Option<&mut Self::LocalState>,
+        global_state: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
-        scan_discover("qdrant_context", bind_data, global_state, &mut output)
+        scan_discover("qdrant_context", bind_data, global_state, output)
     }
 }
 
 fn bind_discover(
     context: &Context,
-    arguments: &[BindArgument],
+    arguments: &BindArguments<'_>,
     require_target: bool,
 ) -> Result<DiscoverRequest> {
     let collection = required_string(arguments, 0, "collection")?;
@@ -155,7 +135,7 @@ fn scan_discover(
     operation: &'static str,
     bind_data: &DiscoverRequest,
     global_state: Option<&Mutex<Fetched<crate::result::QueryRow>>>,
-    output: &mut DataChunkRef<'_>,
+    output: &mut DataChunk<'_>,
 ) -> Result<()> {
     let state = global_state
         .ok_or_else(|| Error::internal(format!("{operation}: missing global state")))?;

@@ -16,20 +16,49 @@ concurrency:
 jobs:
   duckdb-stable-build:
     name: Build extension binaries
-    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@main
+    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@2e55583b99afcc6e5dac3791232b9a6041aa9c5e
     with:
-      duckdb_version: v2.0.0
-      ci_tools_version: main
+      duckdb_version: v2.0.1
+      ci_tools_version: 2e55583b99afcc6e5dac3791232b9a6041aa9c5e
       extension_name: qdrant
       extra_toolchains: rust;python3
       exclude_archs: 'linux_amd64_musl,wasm_mvp,wasm_eh,wasm_threads'
 
+  signed-repository-e2e:
+    name: Signed repository end-to-end
+    needs: duckdb-stable-build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download built linux_amd64 extension
+        uses: actions/download-artifact@v7
+        with:
+          pattern: qdrant-*-extension-linux_amd64
+          path: artifacts
+
+      - name: Install DuckDB 2.0.1 CLI
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/duckdb-cli.tar.gz \
+            https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz
+          mkdir -p /tmp/duckdb-cli
+          tar -xzf /tmp/duckdb-cli.tar.gz -C /tmp/duckdb-cli
+
+      - name: Test signed repository install and load
+        run: DUCKDB_CLI=/tmp/duckdb-cli/duckdb bash scripts/test-repository-e2e.sh artifacts
+
   # Publish only on a v* tag. DuckDB 2.0 custom repositories are a static tree,
-  # so there is nothing to deploy besides the signed artifacts:
+  # served here by GitHub Pages:
   #   <prefix>/<duckdb_version>/<platform>/qdrant.duckdb_extension.gz
   #   <prefix>/qdrant/<extension_version>/<duckdb_version>/<platform>/qdrant.duckdb_extension.gz
   #   <prefix>/.well-known/duckdb-extension-repo.json
-  # See docs/signed-repository.md.
+  #   <prefix>/SHA256SUMS
+  # Set repository variable EXTENSION_REPO_URL to override the Pages prefix
+  # (for a custom domain). See docs/signed-repository.md.
   publish:
     name: Sign and publish extension repository
     needs: duckdb-stable-build
@@ -37,6 +66,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -51,6 +85,7 @@ jobs:
         env:
           EXTENSION_SIGNING_KEY: ${{ secrets.EXTENSION_SIGNING_KEY }}
           EXTENSION_VERSION: ${{ github.ref_name }}
+          REPOSITORY_URL: ${{ vars.EXTENSION_REPO_URL || format('https://{0}.github.io/{1}', github.repository_owner, github.event.repository.name) }}
         run: |
           set -euo pipefail
           if [ -z "${EXTENSION_SIGNING_KEY:-}" ]; then
@@ -75,33 +110,20 @@ jobs:
             exit 1
           fi
 
-      - name: Upload repository
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.EXTENSION_REPO_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.EXTENSION_REPO_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          REPO_ENDPOINT: ${{ vars.EXTENSION_REPO_ENDPOINT }}
-          REPO_BUCKET: ${{ vars.EXTENSION_REPO_BUCKET }}
+      - name: Add Pages marker and checksums
         run: |
           set -euo pipefail
-          if [ -z "${REPO_ENDPOINT:-}" ] || [ -z "${REPO_BUCKET:-}" ]; then
-            echo "set repository variables EXTENSION_REPO_ENDPOINT and EXTENSION_REPO_BUCKET" >&2
-            exit 1
-          fi
-          if [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
-            echo "set secrets EXTENSION_REPO_ACCESS_KEY_ID and EXTENSION_REPO_SECRET_ACCESS_KEY" >&2
-            exit 1
-          fi
+          touch repo/.nojekyll
+          (cd repo && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 
-          cd repo
-          while IFS= read -r file; do
-            case "$file" in
-              *.json) content_type=application/json ;;
-              *) content_type=application/gzip ;;
-            esac
-            # No --content-encoding: DuckDB detects gzip from the bytes.
-            aws s3 cp "$file" "s3://$REPO_BUCKET/${file#./}" \
-              --endpoint-url "$REPO_ENDPOINT" \
-              --content-type "$content_type" \
-              --no-progress
-          done < <(find . -type f | sort)
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: repo
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5

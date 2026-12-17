@@ -1,9 +1,9 @@
-# Real-world demo: ESCI products, Qdrant 1.20.2, DuckDB 2.0
+# Real-world demo: ESCI products, Qdrant 1.20.4, DuckDB 2.0.1
 
 One corpus, one embedding model, two engines:
 
-- **Qdrant 1.20.2** serves filtered dense ANN and BM25 over the payload index.
-- **DuckDB 2.0** joins, aggregates, computes nDCG and recall, and holds a local
+- **Qdrant 1.20.4** serves filtered dense ANN and BM25 over the payload index.
+- **DuckDB 2.0.1** joins, aggregates, computes nDCG and recall, and holds a local
   duck-vss HNSW index for offline work.
 - **Same ids and same model** on both sides, so results are comparable row by
   row.
@@ -25,13 +25,13 @@ query after it goes through the extension.
 ## Prerequisites
 
 - Docker with Compose
-- DuckDB **v2.0.0** CLI (the extension loads only in that version)
+- DuckDB **v2.0.1** CLI (the extension loads only in that version)
 - Python 3.10+ and `uv` (`pip install uv`)
 - About 4 GB free: 460 MB parquet, the snapshot, the Qdrant volume, the local
   DuckDB file, PyTorch, and the embedding model
 - Build tools for the extension (`make configure && make debug`)
 
-## 1. Start Qdrant 1.20.2
+## 1. Start Qdrant 1.20.4
 
 ```bash
 docker compose -f demo/compose.yaml up -d
@@ -108,6 +108,10 @@ same vector can be used by Qdrant and DuckDB.
 
 ## 4. Build the extension
 
+New users can skip the local build and install the signed hosted extension instead; see the
+[main README](../README.md#install). The demo commands below load the local debug binary with
+`-unsigned` for development.
+
 ```bash
 make configure
 make debug
@@ -118,14 +122,14 @@ On Windows, `make` needs a Python on `PATH`. If `make configure` fails with
 
 ```powershell
 uv venv configure/venv --python 3.13
-uv pip install --python configure/venv/Scripts/python.exe duckdb==2.0.0
+uv pip install --python configure/venv/Scripts/python.exe duckdb==2.0.1
 make configure
 make debug PYTHON_BIN=configure/venv/Scripts/python.exe
 ```
 
-The DuckDB CLI v2.0.0 asset is
+The DuckDB CLI v2.0.1 asset is
 `duckdb-cli-windows-amd64.tar.gz` (or the Linux equivalent) from the
-[DuckDB v2.0.0 release](https://github.com/duckdb/duckdb/releases/tag/v2.0.0).
+[DuckDB v2.0.1 release](https://github.com/duckdb/duckdb/releases/tag/v2.0.1).
 
 The loadable file is
 `build/debug/extension/qdrant/qdrant.duckdb_extension`.
@@ -338,7 +342,7 @@ DuckDB owns `GROUP BY` over data you already have.
 
 ```bash
 configure/venv/Scripts/python.exe demo/report.py
-# or: uv run --with duckdb==2.0.0 demo/report.py --out out/report.md
+# or: uv run --with duckdb==2.0.1 demo/report.py --out out/report.md
 ```
 
 `demo/report.py` runs `demo/decide.sql`, `demo/fuse.sql`, and `demo/evaluate.sql`
@@ -358,6 +362,8 @@ duckdb -unsigned -cmd "LOAD 'build/debug/extension/qdrant/qdrant.duckdb_extensio
 `limit 130 is above 128; qdrant_batch returns one page per query in v1`.
 
 ## Measured on Qdrant 1.20.2
+
+Frozen run from 2026-11-18 on Qdrant 1.20.2 and DuckDB 2.0.0; not re-measured on the current Qdrant 1.20.4 / DuckDB 2.0.1 target.
 
 Fifty judged ESCI queries, snapshot `esci-products.snapshot` (164,900 points),
 DuckDB 2.0.0, extension built from this tree:
@@ -385,7 +391,7 @@ Check that claim with a fresh in-memory database:
 
 ```bash
 python demo/batch_parity.py
-# or: uv run --with duckdb==2.0.0 demo/batch_parity.py --limit 50
+# or: uv run --with duckdb==2.0.1 demo/batch_parity.py --limit 50
 ```
 
 `demo/batch_parity.py` needs `out/queries.parquet` from step 3, the built
@@ -395,7 +401,7 @@ score-difference count. It never opens `demo/demo.duckdb`.
 
 ## What this demonstrates
 
-1. A published Qdrant snapshot restores into 1.20.2 and is immediately
+1. A published Qdrant snapshot restores into Qdrant 1.20+ (measured on 1.20.2) and is immediately
    queryable through the extension with the model that built it.
 2. Dense ANN, 1.20 BM25, and server-side dense+text fusion are all reachable
    from SQL, and ranks can also be fused where the data already is.

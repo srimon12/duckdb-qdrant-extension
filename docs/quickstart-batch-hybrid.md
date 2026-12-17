@@ -12,20 +12,49 @@ If you want the measured demo with a real corpus, use
 
 | Piece | Version | Why |
 | --- | --- | --- |
-| Qdrant server | 1.20.2 | BM25 text search needs 1.20+, and the demo targets 1.20.2 |
-| DuckDB | 2.0.0 | the extension loads only in this version, and only unsigned |
-| Rust toolchain | stable | `make debug` builds the extension locally |
+| Qdrant server | 1.20.4 | BM25 text search needs 1.20+; 1.20.4 is the current patch release |
+| DuckDB | 2.0.1 | the extension loads only in this version; the hosted build is signed |
+| DuckDB extension | hosted repository | install with SQL below; no clone or Rust build |
 
 A Qdrant collection with a dense vector named `dense` is assumed below. Named
 vectors are optional for `qdrant_batch`, but the examples use one.
 
-## Build and load
+## Install and load
 
-```bash
-make configure
-make debug
-duckdb -unsigned -cmd "LOAD 'build/debug/extension/qdrant/qdrant.duckdb_extension';"
+Start DuckDB 2.0.1 (`duckdb --version` must print `v2.0.1`). Register the
+signed repository once per machine and install the extension:
+
+```sql
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY veristamp
+    WITH PREFIX 'https://srimon12.github.io/duckdb-qdrant-extension'
+    USING PUBLIC KEYS
+        '-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmQplT5A2Z6aDr41MaH6m
+gQCA+9KG8+Fk8IeQBiBc2tr+zMJ3xat4OIkie13PBCncDzOS18hMxFPmzGg7a9so
+LCbBi9iOKSOxDgyDhu5M4IBay9ZiTIGaCNcM+GNG7Oohl4ODXB1NXozrzmBoi3EK
+trUft5c4Ab0k+sAF14zg+SHrplbeqonbI4aX45qEHlHoiOgFrk2lnU8tfz3HIsLe
+b/RPM5l1Nj9i6kSV3Qc/lq9jHaJ6DrWZFVtIFvQTn3Ffzq+e8Ao6joC8ptf/sVJl
+9wzYq/Yx6kFGoonn1AhrFnYpwXC92rhiamDZAXBU4/QGW8uYv53op+VEX78Tm+UJ
+UwIDAQAB
+-----END PUBLIC KEY-----',
+        '-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv952hCdQfVoXZ5CGx6Jy
+Riv5TMdqoYpejIRMGsRMIIl5odIlIz8On7GTuyBGEO3frTKQWalBAmAU3y2VWdi4
+LuEU4fcj8rPmXhefPwT/vEEqOYW8oxR5HPry8MeJ3cMt6dxqGoJgGprPflG5PMMQ
+3UUNsTxKbf4NUl4i1RaSdt/tOEfM5wopVLiWI9eeFNIvpklhKrzouFxNYiwNbw0v
+nRGUgvdIyI9ncP+WKsyLWKonskHnGzaSSc7TIzBRSyCBP2JW/3kVdc2oQDbKLuSg
+pk8XYlwJytms4SsCYp97tHFOrAD1yJk/vPCwKQPqS0bQ+L7YbMs/rUi69Mj1PffE
+nwIDAQAB
+-----END PUBLIC KEY-----';
+
+INSTALL AND LOAD qdrant FROM veristamp;
 ```
+
+If the repository URL returns `404`, Pages has not been enabled or no release
+tag has been published yet; see the [main README](../README.md#install) for the
+keyless variant and verification steps. In later sessions load with
+`LOAD qdrant FROM veristamp;`.
 
 Inside the shell:
 
@@ -176,6 +205,10 @@ the quoted form.
 - The extension does not embed text. Vectors come from your model.
 
 ## What the demo measured
+
+These numbers are a frozen run from 2026-11-18 on Qdrant 1.20.2 and DuckDB
+2.0.0; they have not been re-measured on Qdrant 1.20.4 / DuckDB 2.0.1. The SQL
+shape is unchanged.
 
 The repository's ESCI demo restores a published snapshot of 164,900 products
 with 384-dimensional `multilingual-e5-small` vectors, then scores four runs over

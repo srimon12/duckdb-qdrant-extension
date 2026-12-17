@@ -1,7 +1,7 @@
 services:
   qdrant:
-    image: qdrant/qdrant:v1.20.2
-    container_name: qdrant-1.20.2
+    image: qdrant/qdrant:v1.20.4
+    container_name: qdrant-1.20.4
     restart: unless-stopped
     ports:
       - "6333:6333"

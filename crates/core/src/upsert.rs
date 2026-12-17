@@ -4,9 +4,9 @@ use std::sync::Mutex;
 
 use duckdb_neo::{
     DuckDBType, FromValue, Result,
-    bind_arguments::BindArgument,
+    bind_arguments::BindArguments,
     connection::Context,
-    data_chunk::DataChunkRef,
+    data_chunk::DataChunk,
     data_chunk::VectorCollection,
     error::Error,
     extension::Extension,
@@ -56,27 +56,17 @@ impl TableFunctionCallbacks for UpsertTable {
 
     fn init_global_state(
         &self,
-        _bind_data: &Self::BindData,
         _context: &Context,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<(Option<Self::GlobalState>, Option<usize>)> {
-        Ok((Some(Mutex::new(Fetched::new())), Some(1)))
-    }
-
-    fn init_local_state(
-        &self,
         _bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _context: &Context,
         _column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::LocalState>> {
-        Ok(None)
+    ) -> Result<Option<Self::GlobalState>> {
+        Ok(Some(Mutex::new(Fetched::new())))
     }
 
     fn bind(
         &self,
         context: &Context,
-        arguments: Vec<BindArgument>,
+        arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
         bind_handle.add_result_column("id", &String::logical_type(context)?)?;
@@ -128,11 +118,11 @@ impl TableFunctionCallbacks for UpsertTable {
 
     fn exec(
         &self,
-        bind_data: &Self::BindData,
-        global_state: Option<&Self::GlobalState>,
-        _local_state: Option<&mut Self::LocalState>,
         _context: &Context,
-        mut output: DataChunkRef<'_>,
+        bind_data: &Self::BindData,
+        _local_state: Option<&mut Self::LocalState>,
+        global_state: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
         let state =
@@ -159,7 +149,7 @@ impl TableFunctionCallbacks for UpsertTable {
             id.set_size(count)?;
             let mut writer = id.writer()?;
             for index in 0..count {
-                writer.set(index, Some(&scan.rows[start + index].id))?;
+                writer.set(index, &scan.rows[start + index].id)?;
             }
         }
         {
@@ -167,7 +157,7 @@ impl TableFunctionCallbacks for UpsertTable {
             status.set_size(count)?;
             let mut writer = status.writer()?;
             for index in 0..count {
-                writer.set(index, Some(&scan.rows[start + index].status))?;
+                writer.set(index, &scan.rows[start + index].status)?;
             }
         }
         scan.next = end;
@@ -220,14 +210,14 @@ fn point(
     Ok(PointStruct::new(id, vectors, payload))
 }
 
-fn vector_matrix(arguments: &[BindArgument], index: usize) -> Result<Vec<Vec<f32>>> {
-    let arg = arguments
-        .get(index)
-        .ok_or_else(|| Error::invalid_input("missing argument vectors"))?;
-    let Some(value) = &arg.value else {
-        return Err(Error::invalid_input("vectors is NULL"));
+fn vector_matrix(arguments: &BindArguments<'_>, index: usize) -> Result<Vec<Vec<f32>>> {
+    if index >= arguments.len()? {
+        return Err(Error::invalid_input("missing argument vectors"));
+    }
+    let Some(value) = arguments.arg(index)?.value()? else {
+        return Err(Error::invalid_input("vectors is NULL or not constant"));
     };
-    let rows = <List<List<f64>>>::from_value(value)?.unwrap_or_default().0;
+    let rows = <List<List<f64>>>::from_value(&value)?.unwrap_or_default().0;
     let mut vectors = Vec::with_capacity(rows.len());
     for (offset, row) in rows.into_iter().enumerate() {
         let row = row.ok_or_else(|| {
@@ -244,9 +234,9 @@ impl ScalarCallbacks for UpsertScalar {
 
     fn exec(
         &self,
+        context: &Context,
         _bind_data: Option<&Self::BindData>,
         _init_data: Option<&mut Self::InitData>,
-        context: &Context,
         input: &mut VectorCollection,
         output: duckdb_neo::vector::Vector<'_, duckdb_neo::vector::Unknown>,
     ) -> Result<()> {
@@ -261,7 +251,6 @@ impl ScalarCallbacks for UpsertScalar {
         let names = input.get_vector_at::<String>(4)?;
         let collection_reader = collections.reader()?;
         let id_reader = ids.reader()?;
-        let vector_reader = vectors.reader()?;
         let payload_reader = payloads.reader()?;
         let name_reader = names.reader()?;
         let endpoint = endpoint(context, "", "", None)?;
@@ -274,14 +263,10 @@ impl ScalarCallbacks for UpsertScalar {
                 .get(index)?
                 .ok_or_else(|| Error::invalid_input("id is NULL"))?
                 .to_string();
-            let vector = vector_reader
-                .get(index)?
+            let vector = vectors
+                .get_value_slow(index)?
+                .get::<List<f64>>()?
                 .ok_or_else(|| Error::invalid_input("vector is NULL"))?;
-            let mut values = Vec::with_capacity(vector.len());
-            for item in vector.iter() {
-                let number = item.ok_or_else(|| Error::invalid_input("vector contains NULL"))?;
-                values.push(*number);
-            }
             let payload = payload_reader
                 .get(index)?
                 .map(|text| text.to_string())
@@ -290,7 +275,7 @@ impl ScalarCallbacks for UpsertScalar {
                 .get(index)?
                 .map(|text| text.to_string())
                 .filter(|text| !text.is_empty());
-            let vector = dense_vector(values.into_iter().map(Some).collect()).map_err(invalid)?;
+            let vector = dense_vector(vector.0).map_err(invalid)?;
             let status = upsert_batch(&UpsertBind {
                 collection,
                 ids: vec![id],
@@ -300,7 +285,7 @@ impl ScalarCallbacks for UpsertScalar {
                 endpoint: endpoint.clone(),
             })
             .map_err(failure)?;
-            writer.set(index, Some(&status))?;
+            writer.set(index, &status)?;
         }
         Ok(())
     }

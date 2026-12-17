@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Sign or verify a DuckDB extension binary the way DuckDB v2.0 does it.
+# Sign or verify a DuckDB extension binary the way DuckDB v2.0.1 does it.
 #
 # This mirrors the two things DuckDB itself uses at install and load time:
 #
@@ -8,7 +8,7 @@
 #      chunks, each chunk is SHA-256 hashed, and the 32-byte digests are
 #      concatenated and hashed again. `sha256sum` of the whole file is a
 #      different value and DuckDB never uses it.
-#      Reference: duckdb/duckdb v2.0.0 scripts/compute-extension-hash.sh and
+#      Reference: duckdb/duckdb v2.0.1 scripts/compute-extension-hash.sh and
 #      src/main/extension/extension_load.cpp (InitializeAncillaryData,
 #      ComputeFinalHash).
 #

@@ -4,9 +4,9 @@ use std::sync::Mutex;
 
 use duckdb_neo::{
     Result,
-    bind_arguments::BindArgument,
+    bind_arguments::BindArguments,
     connection::Context,
-    data_chunk::DataChunkRef,
+    data_chunk::DataChunk,
     error::Error,
     extension::Extension,
     signature::{FunctionDocumentationBuilder, FunctionParameter, SignatureBuilder},
@@ -38,27 +38,17 @@ impl TableFunctionCallbacks for QueryTable {
 
     fn init_global_state(
         &self,
-        _bind_data: &Self::BindData,
         _context: &Context,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<(Option<Self::GlobalState>, Option<usize>)> {
-        Ok((Some(Mutex::new(Fetched::new())), Some(1)))
-    }
-
-    fn init_local_state(
-        &self,
         _bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _context: &Context,
         _column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::LocalState>> {
-        Ok(None)
+    ) -> Result<Option<Self::GlobalState>> {
+        Ok(Some(Mutex::new(Fetched::new())))
     }
 
     fn bind(
         &self,
         context: &Context,
-        arguments: Vec<BindArgument>,
+        arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
         declare_scored(context, bind_handle)?;
@@ -72,11 +62,11 @@ impl TableFunctionCallbacks for QueryTable {
 
     fn exec(
         &self,
-        bind_data: &Self::BindData,
-        global_state: Option<&Self::GlobalState>,
-        _local_state: Option<&mut Self::LocalState>,
         _context: &Context,
-        mut output: DataChunkRef<'_>,
+        bind_data: &Self::BindData,
+        _local_state: Option<&mut Self::LocalState>,
+        global_state: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
         let state =
@@ -87,7 +77,7 @@ impl TableFunctionCallbacks for QueryTable {
         scan.load(|| run_nearest(bind_data).map_err(failure))?;
         let capacity = output.capacity()?;
         let (start, end) = scan.window(capacity);
-        write_scored(&mut output, &scan.rows, start, end - start)?;
+        write_scored(output, &scan.rows, start, end - start)?;
         scan.next = end;
         Ok(())
     }
@@ -104,7 +94,7 @@ pub fn run_nearest(
 
 pub fn read_scope(
     context: &Context,
-    arguments: &[BindArgument],
+    arguments: &BindArguments<'_>,
     collection: String,
     limit_index: usize,
 ) -> Result<Scope> {
@@ -137,7 +127,7 @@ pub fn read_scope(
     })
 }
 
-fn optional_i64_non_zero(arguments: &[BindArgument], index: usize) -> Result<Option<i64>> {
+fn optional_i64_non_zero(arguments: &BindArguments<'_>, index: usize) -> Result<Option<i64>> {
     match crate::args::optional_i64(arguments, index)? {
         Some(0) => Ok(None),
         other => Ok(other),

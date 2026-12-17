@@ -2,63 +2,95 @@
 
 Qdrant retrieves. DuckDB filters, joins, and aggregates the rows. One SQL session does both.
 
-The extension speaks gRPC through `qdrant-client` 1.20. It targets Qdrant 1.20.2 and loads in DuckDB `v2.0.0`. Builds are published from a signed custom extension repository, so a normal install does **not** need `-unsigned`.
+The extension speaks gRPC through `qdrant-client` 1.20.0, targets Qdrant 1.20.4, and loads in DuckDB `v2.0.1`. Release builds are signed and published from a custom extension repository at `https://srimon12.github.io/duckdb-qdrant-extension`. A normal install does **not** need `-unsigned`.
 
 ## Install
 
-DuckDB `v2.0.0` only. The binary ABI is `C_STRUCT_UNSTABLE`, so it is rebuilt and re-signed for each DuckDB release and does not load in any other version.
+DuckDB `v2.0.1` only. The binary ABI is `C_STRUCT_UNSTABLE`, so it is rebuilt and re-signed for each DuckDB release and does not load in any other version. Get the 2.0.1 CLI with `curl -fsSL https://install.duckdb.org | sh` and check that `duckdb --version` prints `v2.0.1`.
 
-`https://extensions.example.com` is a placeholder for the host that serves the repository. Replace it with the published prefix, without a trailing slash: DuckDB appends the path itself.
+The repository is a static file tree served by GitHub Pages. Pushing a `v*` tag publishes it through the `Main Extension Distribution Pipeline` workflow. If the prefix below returns `404`, GitHub Pages is not enabled with Source **GitHub Actions** yet, or no release tag has been pushed. Maintainers can follow [Releasing](docs/signed-repository.md#releasing).
 
-Pin the repository key once per machine:
+Register the repository and pin both keys once per machine. No clone or build is needed:
 
 ```sql
 SET allow_extension_repositories = 'allowed';
 CREATE EXTENSION REPOSITORY veristamp
-    WITH PREFIX 'https://extensions.example.com'
+    WITH PREFIX 'https://srimon12.github.io/duckdb-qdrant-extension'
     USING PUBLIC KEYS
-        '<contents of keys/qdrant-release.pub.pem>',
-        '<contents of keys/qdrant-reserve.pub.pem>';
+        '-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmQplT5A2Z6aDr41MaH6m
+gQCA+9KG8+Fk8IeQBiBc2tr+zMJ3xat4OIkie13PBCncDzOS18hMxFPmzGg7a9so
+LCbBi9iOKSOxDgyDhu5M4IBay9ZiTIGaCNcM+GNG7Oohl4ODXB1NXozrzmBoi3EK
+trUft5c4Ab0k+sAF14zg+SHrplbeqonbI4aX45qEHlHoiOgFrk2lnU8tfz3HIsLe
+b/RPM5l1Nj9i6kSV3Qc/lq9jHaJ6DrWZFVtIFvQTn3Ffzq+e8Ao6joC8ptf/sVJl
+9wzYq/Yx6kFGoonn1AhrFnYpwXC92rhiamDZAXBU4/QGW8uYv53op+VEX78Tm+UJ
+UwIDAQAB
+-----END PUBLIC KEY-----',
+        '-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv952hCdQfVoXZ5CGx6Jy
+Riv5TMdqoYpejIRMGsRMIIl5odIlIz8On7GTuyBGEO3frTKQWalBAmAU3y2VWdi4
+LuEU4fcj8rPmXhefPwT/vEEqOYW8oxR5HPry8MeJ3cMt6dxqGoJgGprPflG5PMMQ
+3UUNsTxKbf4NUl4i1RaSdt/tOEfM5wopVLiWI9eeFNIvpklhKrzouFxNYiwNbw0v
+nRGUgvdIyI9ncP+WKsyLWKonskHnGzaSSc7TIzBRSyCBP2JW/3kVdc2oQDbKLuSg
+pk8XYlwJytms4SsCYp97tHFOrAD1yJk/vPCwKQPqS0bQ+L7YbMs/rUi69Mj1PffE
+nwIDAQAB
+-----END PUBLIC KEY-----';
 ```
 
-Or leave out `USING PUBLIC KEYS` and let DuckDB fetch `.well-known/duckdb-extension-repo.json`, then compare the fingerprint `CREATE` prints against this table:
+`allow_extension_repositories` is `hosts` by default in DuckDB 2.0.1. Prefix registration requires the `'allowed'` opt-in. While a process is running the setting can only be tightened (`hosts` to `allowed` to `hosts_only` to `forbidden`), never loosened. The setting is not persisted.
 
-| Key | Fingerprint |
+Instead of pasting the keys, you can let DuckDB fetch `.well-known/duckdb-extension-repo.json`. Then compare the fingerprints printed by `CREATE` with this table:
+
+```sql
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY veristamp
+    WITH PREFIX 'https://srimon12.github.io/duckdb-qdrant-extension';
+```
+
+| Key | SHA-256 fingerprint (DER) |
 | --- | --- |
 | release | `sha256:895450d57a8701ba79c91117ed9193a5f9b427fc83c2d57293199df8d37da594` |
 | reserve | `sha256:672f5a4cae38524a01904c863172a544b07a2dba8ca5911f3acec8e8f381a0b5` |
 
-Without the inline keys, whoever can write to the bucket chooses the key at that moment. Pinning both keys from the start is the only cheap path to rotation, because there is no revocation or expiry.
+Without inline keys, whoever can write to the repository at that moment chooses the key. Pinning both keys from the start is the only cheap path to rotation, because there is no revocation or expiry. The public keys also live in [keys/](keys/).
 
-Install and load by repository name, with an identifier, not a quoted string:
+Install and load by repository name:
 
 ```sql
 SET allow_extension_repositories = 'allowed';
 INSTALL AND LOAD qdrant FROM veristamp;
 ```
 
-Later sessions need the opt-in and an explicit load:
+In DuckDB 2.0.1 the repository name can be quoted or unquoted when it is already registered. Later sessions only need an explicit load, with no opt-in and no network:
 
 ```sql
-SET allow_extension_repositories = 'allowed';
 LOAD qdrant FROM veristamp;
 ```
 
-`allow_extension_repositories` is per session and is not persisted. `CREATE` and `INSTALL` need `'allowed'`; `LOAD` works under the default.
+Check the installed build:
+
+```sql
+SELECT extension_name, loaded, install_mode, installed_from, signature_key_fingerprint
+FROM duckdb_extensions()
+WHERE extension_name = 'qdrant';
+```
+
+`install_mode` is `REPOSITORY`, `installed_from` is `veristamp`, and `signature_key_fingerprint` is the key that verified the build.
 
 ### What does not work
 
-- **A bare `LOAD qdrant` fails** with `not found`. Repository extensions install under `~/.duckdb/extensions/<duckdb_version>/<platform>/repositories/veristamp/`, and a plain load does not look there. The same applies to autoloading.
+- **A bare `LOAD qdrant` fails** with `not found`. Repository extensions install under `~/.duckdb/extensions/v2.0.1/<platform>/repositories/veristamp/`, and a plain load does not look there. Autoloading does not find them either.
 - **A local file is checked against DuckDB's core keys.** `LOAD './qdrant.duckdb_extension'` fails unless DuckDB was started with `-unsigned`, which also disables the check for every other extension in that session.
 - **`custom_extension_repository` does not use the pinned key.** It verifies against the core keys and fails with `Invalid signature`.
-- **`UPDATE EXTENSIONS` skips these.** Upgrades are always `FORCE INSTALL`, which needs the opt-in. A plain `INSTALL` of an installed extension is a silent no-op, even with a different `VERSION`.
+- **Host-based registration cannot address a GitHub Pages project path.** `CREATE EXTENSION REPOSITORY srimon12.github.io` reads `.well-known/duckdb-extension-repo.json` at the domain root, which is shared by all GitHub Pages sites. Use the prefix form above. On a custom domain whose root you control, the same metadata file carries `version`, `repository_url`, and `signature_keys`, so host registration works.
+- **`UPDATE EXTENSIONS` has limits.** DuckDB 2.0.1 includes repository installs in `UPDATE EXTENSIONS`, but `UPDATE EXTENSIONS (qdrant)` does not find them. A loaded extension cannot be replaced on Windows until the process exits. Use an explicit reinstall instead:
 
 ```sql
 SET allow_extension_repositories = 'allowed';
 FORCE INSTALL qdrant FROM veristamp;
 ```
 
-Trust is per machine: pinned keys live in `~/.duckdb/extension_repositories/veristamp.duckdb_extension.repo.json`. Each `$HOME` and container image needs its own `CREATE`. `CREATE EXTENSION REPOSITORY IF NOT EXISTS` makes that idempotent.
+Trust is per machine: pinned keys live in `~/.duckdb/extension_repositories/veristamp.duckdb_extension.repo.json`. Every `$HOME` and container image needs its own `CREATE`. `CREATE EXTENSION REPOSITORY IF NOT EXISTS` makes that idempotent. To rotate keys, follow [Rotation](docs/signed-repository.md#rotation).
 
 ### If install fails
 
@@ -66,33 +98,43 @@ Trust is per machine: pinned keys live in `~/.duckdb/extension_repositories/veri
 | --- | --- | --- |
 | `INSTALL qdrant FROM veristamp`, then `LOAD qdrant FROM veristamp` | pinned | works |
 | `INSTALL AND LOAD qdrant FROM veristamp` | pinned | works |
-| `INSTALL AND LOAD qdrant FROM 'veristamp'` | pinned install, core on load | installs, then `not found` |
+| `LOAD qdrant FROM veristamp` in a later session | pinned | works |
+| `INSTALL AND LOAD qdrant FROM 'veristamp'` after registration | pinned | works in 2.0.1 |
 | `INSTALL qdrant FROM 'https://<host>'` | core | invalid signature |
 | `SET custom_extension_repository`, then `INSTALL qdrant` | core | invalid signature |
 | `INSTALL 'https://<host>/.../qdrant.duckdb_extension.gz'` | core | invalid signature |
 | `LOAD './qdrant.duckdb_extension'` | core | invalid signature unless `-unsigned` |
 | `LOAD qdrant` | core or community | not found |
 
-An error path ending in `qdrant.duckdb_extension` rather than `.duckdb_extension.gz` does not mean you uploaded the wrong file. DuckDB retries without the suffix after a missing `.gz` and reports that URL. Over `https://`, a TLS failure produces the same `Failed to install remote extension` message as a missing file. Check the exact URL with `curl` before changing anything.
+An error path ending in `qdrant.duckdb_extension` rather than `.duckdb_extension.gz` does not mean you uploaded the wrong file. DuckDB retries without the suffix after a missing `.gz` and reports that URL. Over `https://`, a TLS failure produces the same `Failed to install remote extension` message as a missing file. Over `https://`, DuckDB autoinstalls `httpfs` from core on first use. Check the exact URL with `curl` before changing anything.
+
+A host registration tries `https://host/.well-known/duckdb-extension-repo.json` and requires a verified certificate. An `http://` prefix does not follow redirects. An `https://` prefix needs `httpfs` on first use.
 
 ### Verify the published files yourself
 
 ```bash
-curl -I https://extensions.example.com/v2.0.0/linux_amd64/qdrant.duckdb_extension.gz
-curl -I https://extensions.example.com/.well-known/duckdb-extension-repo.json
+curl -I https://srimon12.github.io/duckdb-qdrant-extension/v2.0.1/linux_amd64/qdrant.duckdb_extension.gz
+curl -I https://srimon12.github.io/duckdb-qdrant-extension/.well-known/duckdb-extension-repo.json
+curl -fsS https://srimon12.github.io/duckdb-qdrant-extension/.well-known/duckdb-extension-repo.json
 ```
 
-Both should return `200`, and the `.gz` response must **not** carry `Content-Encoding`. DuckDB detects gzip from the bytes; the header only gets in the way.
+Both paths should return `200`. The `.gz` response must **not** carry `Content-Encoding`. DuckDB detects gzip from the file bytes; the header only gets in the way. The metadata file contains `version: 1`, `repository_url`, and the PEM keys.
 
-Compare the key you pinned with the key in the repository:
+Compare the key you pinned with the key served by the repository and check published checksums:
 
 ```bash
-curl -fsS https://extensions.example.com/.well-known/duckdb-extension-repo.json \
-  | grep -A1 'BEGIN PUBLIC KEY'
+curl -fsS https://srimon12.github.io/duckdb-qdrant-extension/SHA256SUMS
 openssl pkey -pubin -in keys/qdrant-release.pub.pem -outform DER | openssl dgst -sha256
 ```
 
-The digest must be `895450d...da594`, the same value `CREATE EXTENSION REPOSITORY` printed.
+The digest must match `895450d...da594` and every fingerprint `CREATE EXTENSION REPOSITORY` printed. `SHA256SUMS` records a transport checksum of every published object; authenticity comes from the RSA signature that DuckDB verifies at `INSTALL` and every `LOAD` against the pinned key. To check one download:
+
+```bash
+curl -fsS -o qdrant.duckdb_extension.gz \
+  https://srimon12.github.io/duckdb-qdrant-extension/v2.0.1/linux_amd64/qdrant.duckdb_extension.gz
+sha256sum qdrant.duckdb_extension.gz
+# Compare with the matching line in SHA256SUMS.
+```
 
 If the URL returns `404`, check the path for the DuckDB version and platform of the client. A client on another DuckDB version asks for another directory and fails with the same message.
 
@@ -115,21 +157,13 @@ make sign SIGNING_KEY=/path/to/signing_key.pem
 make repo
 ```
 
-See [docs/signed-repository.md](docs/signed-repository.md) for the footer format, the signing hash, the tree layout and key rotation. Public keys and fingerprints are in [keys/](keys/).
+`make repo` writes `out/repository` with the metadata file, the latest paths, and the versioned paths. Set `REPOSITORY_URL` to override the default Pages prefix. Signing uses OpenSSL only; see [docs/signed-repository.md](docs/signed-repository.md) for the footer format, the signing hash, the tree layout, key rotation, and the release checklist. Public keys and fingerprints are in [keys/](keys/).
 
 ## CI
 
-`Main Extension Distribution Pipeline` builds `windows_amd64` and `linux_amd64`
-on a pull request (reduced CI mode), and also `linux_arm64`, `osx_arm64`, and
-`windows_amd64_mingw` on `main`. `Rust checks` runs fmt, clippy, and the unit
-tests. `Live Qdrant` starts `qdrant/qdrant:v1.20.2` as a service container, sets
-`QDRANT_TEST_URL` to its gRPC port, and runs the live test against it.
+`Main Extension Distribution Pipeline` builds `windows_amd64` and `linux_amd64` on a pull request in reduced CI mode, and also `linux_arm64`, `osx_arm64`, and `windows_amd64_mingw` on `main`. It pins `duckdb/extension-ci-tools` to the same commit as the submodule and builds against DuckDB `v2.0.1`. `Rust checks` runs fmt, clippy, the unit tests, and `scripts/test-signing.sh`. `Signed repository end-to-end` takes the built `linux_amd64` artifact and runs `scripts/test-repository-e2e.sh` with the DuckDB 2.0.1 CLI, covering wrong-key rejection, keyless repository registration, install, load, fingerprint match, and tampered-byte rejection. `Live Qdrant` starts `qdrant/qdrant:v1.20.4` as a service container and runs the live test.
 
-A tag push starting with `v` also runs the `publish` job. It downloads every
-built platform artifact, signs it, builds the repository tree and uploads it to
-the bucket. The bucket endpoint, name and credentials are repository settings,
-never files in the repository; the list is in
-[docs/signed-repository.md](docs/signed-repository.md#ci).
+A tag push starting with `v` also runs the `publish` job. It downloads every built platform artifact, signs each one with the `EXTENSION_SIGNING_KEY` secret, builds the repository tree, verifies every signature against `keys/qdrant-release.pub.pem` or `keys/qdrant-reserve.pub.pem`, writes `.nojekyll` and `SHA256SUMS`, and deploys GitHub Pages. No bucket or private key is stored in the repository. Enable Settings -> Pages -> Source: GitHub Actions once before the first tag. Set the repository variable `EXTENSION_REPO_URL` only if a custom domain replaces the default Pages prefix. The signing key secret must match the release or reserve public key; the builder refuses a signature from any other key.
 
 ## Settings
 
@@ -154,7 +188,7 @@ Search rows are always `id` VARCHAR, `score` DOUBLE, and `payload` VARCHAR. `id`
 | 2 | More retrieval on the same row shape | A write, a collection listing, or a scroll |
 | 3 | Catalog, scroll, and a thin upsert | Another search mode |
 | 1.20 | `qdrant_text`: BM25 on a payload index | A vector query |
-| 1.20.2 | `qdrant_batch`, `qdrant_hybrid_text`: one batch RPC, server-side dense+text fusion | A sparse model |
+| 1.20.2+ | `qdrant_batch`, `qdrant_hybrid_text`: one batch RPC, server-side dense+text fusion | A sparse model |
 
 Full SQL for phase 2 is in [docs/phase-2.md](docs/phase-2.md). Full SQL for phase 3 is in [docs/phase-3.md](docs/phase-3.md). The workload design and a runnable end-to-end example are in [docs/real-world.md](docs/real-world.md) and [demo/](demo/). A short path from a running Qdrant to the batch and hybrid functions is in [docs/quickstart-batch-hybrid.md](docs/quickstart-batch-hybrid.md).
 
@@ -314,10 +348,10 @@ useful when you want the two ranked lists in DuckDB. A `limit` above 128 is
 paged with `offset`, and the prefetch floor rises to the requested limit. Results
 were stable in tests; the order of fused score ties is not a Qdrant guarantee.
 
-#### Batch (Qdrant 1.20.2)
+#### Batch (Qdrant 1.20.2+)
 
 `qdrant_batch` sends many queries in one `query_batch` RPC, with one filter for
-all of them. Qdrant 1.20.2 optimized exactly this shape. Rows are
+all of them. Qdrant 1.20.4 keeps the same wire API. Rows are
 `query_index BIGINT`, `id`, `score`, `payload`.
 
 `queries` is a JSON string. Dense mode is an array of vectors, text mode is an
@@ -375,6 +409,13 @@ Collection create and delete, point delete, payload updates, shard and cluster a
 ```text
 $env:QDRANT_TEST_URL = 'http://127.0.0.1:6334'
 cargo test -p qdrant_core --lib live_qdrant_120
+```
+
+Signing and repository checks run without Qdrant:
+
+```bash
+bash scripts/test-signing.sh
+DUCKDB_CLI=/path/to/duckdb bash scripts/test-repository-e2e.sh build/debug/extension/qdrant/qdrant.duckdb_extension
 ```
 
 The live test creates a throwaway collection, runs phase 2, phase 3, BM25,

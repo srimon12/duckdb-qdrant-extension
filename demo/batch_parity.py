@@ -14,7 +14,7 @@ out/queries.parquet from demo/embed.py.
 
 Run:
     python demo/batch_parity.py
-    # or: uv run --with duckdb==2.0.0 demo/batch_parity.py --limit 50
+    # or: uv run --with duckdb==2.0.1 demo/batch_parity.py --limit 50
 """
 
 import argparse
