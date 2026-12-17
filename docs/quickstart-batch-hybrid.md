@@ -64,7 +64,13 @@ SET qdrant_api_key = '';
 ```
 
 `qdrant_api_key` defaults to `QDRANT_API_KEY`. An empty key sends no key, and the
-extension never writes the key into an error message.
+extension never writes the key into an error message. `current_setting('qdrant_api_key')`
+returns an opaque process-local token, not the key. Use `SET qdrant_ca_cert_path`,
+`SET qdrant_proxy` (`http://host:port` HTTP CONNECT), and `SET qdrant_allow_hosts`
+for endpoint controls. Plaintext `http://` to a non-loopback host is rejected
+unless `SET qdrant_allow_insecure_http = true`. Writes stay disabled until
+`SET qdrant_allow_writes = true`; `qdrant_max_points` and `qdrant_deadline_ms`
+bound large paged calls.
 
 ## Turn on BM25 for one payload field
 
@@ -184,6 +190,15 @@ FROM qdrant_collection_info(collection := 'articles');
 `created_at` is UTC and comes from Qdrant 1.20+. It is `NULL` when the server
 sent no timestamp, which happens on older Qdrant versions, or when the value is
 before the Unix epoch. `NULL` does not mean the column is missing.
+
+`qdrant_query`, `qdrant_text`, `qdrant_hybrid`, `qdrant_hybrid_text`,
+`qdrant_batch`, `qdrant_recommend`, `qdrant_discover`, and `qdrant_context`
+accept `filter_sql` (SQL-like payload predicates lowered to Qdrant filters) and
+`hnsw_ef` (dense HNSW beam size) at the end of their named arguments. For typed
+joins and `GROUP BY`, use `qdrant_scan(collection := 'articles', fields := 'title VARCHAR, year BIGINT', limit := 1000)`;
+it returns `_qdrant_id`, nullable `_qdrant_score`, and typed payload columns with
+projection pushdown. See the [main README](../README.md#settings) for the safety
+settings and the checked `qdrant_raw_query` JSON form.
 
 ## SQL syntax note
 

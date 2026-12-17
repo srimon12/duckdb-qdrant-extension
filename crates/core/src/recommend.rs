@@ -121,6 +121,8 @@ pub fn register(extension: &Extension) -> Result<()> {
             .param(FunctionParameter::with_default("url", String::new()))
             .param(FunctionParameter::with_default("api_key", String::new()))
             .param(FunctionParameter::with_default("timeout_secs", 0_i64))
+            .param(FunctionParameter::with_default("filter_sql", String::new()))
+            .param(FunctionParameter::with_default("hnsw_ef", 0_i64))
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .description("Recommend points from positive and negative ids or vectors.")

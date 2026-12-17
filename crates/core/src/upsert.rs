@@ -27,7 +27,7 @@ use crate::client::Endpoint;
 use crate::client::{client, retry};
 use crate::emit::Fetched;
 use crate::error::context;
-use crate::settings::endpoint;
+use crate::settings::{endpoint, require_writes};
 use crate::types::{dense_vector, point_id_text};
 
 #[derive(Clone)]
@@ -69,6 +69,7 @@ impl TableFunctionCallbacks for UpsertTable {
         arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
+        require_writes(context)?;
         bind_handle.add_result_column("id", &String::logical_type(context)?)?;
         bind_handle.add_result_column("status", &String::logical_type(context)?)?;
         let collection = required_string(&arguments, 0, "collection")?;
@@ -240,6 +241,7 @@ impl ScalarCallbacks for UpsertScalar {
         input: &mut VectorCollection,
         output: duckdb_neo::vector::Vector<'_, duckdb_neo::vector::Unknown>,
     ) -> Result<()> {
+        require_writes(context)?;
         let rows = input.row_count()?;
         let mut output = output.cast::<String>()?;
         output.set_size(rows)?;

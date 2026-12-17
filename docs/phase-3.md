@@ -39,6 +39,12 @@ Upsert is frozen. The code stays for tests and small writes, but it is not a
 loader and gets no new features: a snapshot or the source pipeline owns bulk
 load. It is not update-by-filter, not delete, and not a payload patch.
 
+Writes are gated off by default. Enable them for the session first:
+
+```sql
+SET qdrant_allow_writes = true;
+```
+
 The batch form sends one RPC:
 
 ```sql

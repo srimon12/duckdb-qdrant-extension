@@ -8,11 +8,13 @@ use qdrant_client::qdrant::with_payload_selector::SelectorOptions;
 use qdrant_client::qdrant::{
     Condition, ContextInputBuilder, DiscoverInputBuilder, Filter, Fusion, MinShould,
     PayloadIncludeSelector, PointId, PrefetchQueryBuilder, Query, QueryPoints, QueryPointsBuilder,
-    Range, RecommendInputBuilder, RecommendStrategy, TextQueryBuilder, VectorInput, query,
+    Range, RecommendInputBuilder, RecommendStrategy, SearchParamsBuilder, TextQueryBuilder,
+    VectorInput, query,
 };
 use serde_json::Value;
 
 use crate::client::Endpoint;
+use crate::filter_sql::parse_filter_sql;
 
 pub const DEFAULT_URL: &str = "http://localhost:6334";
 pub const DEFAULT_LIMIT: u64 = 10;
@@ -28,6 +30,7 @@ pub struct Scope {
     pub score_threshold: Option<f32>,
     pub with_payload: bool,
     pub payload_fields: Option<Vec<String>>,
+    pub hnsw_ef: Option<u64>,
     pub endpoint: Endpoint,
 }
 
@@ -130,6 +133,18 @@ pub fn parse_filter(text: &str) -> Result<Option<Filter>, String> {
     Ok(Some(filter_from_value(&value)?))
 }
 
+/// Choose exactly one filter source: Qdrant JSON or lowered `filter_sql`.
+pub fn parse_scope_filter(filter: &str, filter_sql: &str) -> Result<Option<Filter>, String> {
+    if !filter.trim().is_empty() && !filter_sql.trim().is_empty() {
+        return Err("pass either filter or filter_sql, not both".to_string());
+    }
+    if !filter_sql.trim().is_empty() {
+        parse_filter_sql(filter_sql)
+    } else {
+        parse_filter(filter)
+    }
+}
+
 pub fn payload_selector(with_payload: bool, fields: Option<&[String]>) -> SelectorOptions {
     match fields {
         Some([]) => false.into(),
@@ -152,6 +167,9 @@ pub fn decorate(scope: &Scope, mut query: QueryPointsBuilder) -> QueryPointsBuil
     }
     if let Some(threshold) = scope.score_threshold {
         query = query.score_threshold(threshold);
+    }
+    if let Some(ef) = scope.hnsw_ef {
+        query = query.params(SearchParamsBuilder::default().hnsw_ef(ef).build());
     }
     query
 }
@@ -851,10 +869,15 @@ mod tests {
                 score_threshold: None,
                 with_payload: true,
                 payload_fields: None,
+                hnsw_ef: None,
                 endpoint: crate::client::Endpoint {
                     url: DEFAULT_URL.to_string(),
                     api_key: None,
                     timeout_secs: DEFAULT_TIMEOUT_SECS,
+                    ca_cert_path: None,
+                    proxy: None,
+                    max_points: 0,
+                    deadline_ms: 0,
                 },
             },
             text: "cashew granola bars".to_string(),
@@ -889,10 +912,15 @@ mod tests {
             score_threshold: None,
             with_payload: true,
             payload_fields: None,
+            hnsw_ef: None,
             endpoint: crate::client::Endpoint {
                 url: DEFAULT_URL.to_string(),
                 api_key: None,
                 timeout_secs: DEFAULT_TIMEOUT_SECS,
+                ca_cert_path: None,
+                proxy: None,
+                max_points: 0,
+                deadline_ms: 0,
             },
         }
     }
@@ -1021,10 +1049,15 @@ mod tests {
                 score_threshold: Some(0.75),
                 with_payload: true,
                 payload_fields: None,
+                hnsw_ef: None,
                 endpoint: crate::client::Endpoint {
                     url: DEFAULT_URL.to_string(),
                     api_key: None,
                     timeout_secs: DEFAULT_TIMEOUT_SECS,
+                    ca_cert_path: None,
+                    proxy: None,
+                    max_points: 0,
+                    deadline_ms: 0,
                 },
             },
             vector: vec![0.1, 0.2],

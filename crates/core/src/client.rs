@@ -1,27 +1,46 @@
-//! Tokio runtime and a small cache of Qdrant clients.
+//! Tokio runtime and a small cache of Qdrant gRPC clients.
 //!
-//! Each distinct url, api key, and timeout keeps its own client. Session
-//! settings are read at bind time, so two DuckDB sessions can use two servers.
+//! Each distinct url, api key, timeout, TLS CA, and proxy keeps its own client.
+//! Session settings are read at bind time, so two DuckDB sessions can use two
+//! servers. The tonic channel is built here so a custom CA bundle and an
+//! HTTP CONNECT proxy work without patching `qdrant-client`.
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, Instant};
 
-use qdrant_client::{Qdrant, QdrantError};
+use qdrant_client::qdrant::collections_client::CollectionsClient;
+use qdrant_client::qdrant::points_client::PointsClient;
+use qdrant_client::qdrant::{
+    GetCollectionInfoRequest, GetCollectionInfoResponse, ListCollectionsRequest,
+    ListCollectionsResponse, PointsOperationResponse, QueryBatchPoints, QueryBatchResponse,
+    QueryPoints, QueryResponse, ScrollPoints, ScrollResponse, UpsertPoints,
+};
+use tonic::metadata::MetadataValue;
+use tonic::service::Interceptor;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint as TonicEndpoint, Uri};
+use tonic::{Request, Status, codegen::InterceptedService};
+use tower_service::Service;
 
 use crate::error::{CallError, explain, is_transient};
 
 const CACHE_LIMIT: usize = 8;
 
 static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
-static CLIENTS: Mutex<Option<HashMap<Endpoint, Qdrant>>> = Mutex::new(None);
+static CLIENTS: Mutex<Option<HashMap<Endpoint, Client>>> = Mutex::new(None);
 
-#[derive(Clone, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Endpoint {
     pub url: String,
     pub api_key: Option<String>,
     pub timeout_secs: u64,
+    pub ca_cert_path: Option<String>,
+    pub proxy: Option<String>,
+    pub max_points: u64,
+    pub deadline_ms: u64,
 }
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -41,7 +60,98 @@ where
     runtime().block_on(future)
 }
 
-pub fn client(endpoint: &Endpoint) -> Result<Qdrant, CallError> {
+#[derive(Clone)]
+pub struct Client {
+    channel: Channel,
+    api_key: Option<String>,
+}
+
+impl Client {
+    fn auth(&self) -> Auth {
+        Auth {
+            api_key: self.api_key.clone(),
+        }
+    }
+
+    fn points(&self) -> PointsClient<InterceptedService<Channel, Auth>> {
+        PointsClient::new(InterceptedService::new(self.channel.clone(), self.auth()))
+            .max_decoding_message_size(usize::MAX)
+    }
+
+    fn collections(&self) -> CollectionsClient<InterceptedService<Channel, Auth>> {
+        CollectionsClient::new(InterceptedService::new(self.channel.clone(), self.auth()))
+            .max_decoding_message_size(usize::MAX)
+    }
+
+    pub async fn query(&self, request: QueryPoints) -> Result<QueryResponse, Status> {
+        self.points()
+            .query(request)
+            .await
+            .map(|response| response.into_inner())
+    }
+
+    pub async fn query_batch(
+        &self,
+        request: QueryBatchPoints,
+    ) -> Result<QueryBatchResponse, Status> {
+        self.points()
+            .query_batch(request)
+            .await
+            .map(|response| response.into_inner())
+    }
+
+    pub async fn scroll(&self, request: ScrollPoints) -> Result<ScrollResponse, Status> {
+        self.points()
+            .scroll(request)
+            .await
+            .map(|response| response.into_inner())
+    }
+
+    pub async fn upsert_points(
+        &self,
+        request: UpsertPoints,
+    ) -> Result<PointsOperationResponse, Status> {
+        self.points()
+            .upsert(request)
+            .await
+            .map(|response| response.into_inner())
+    }
+
+    pub async fn list_collections(&self) -> Result<ListCollectionsResponse, Status> {
+        self.collections()
+            .list(ListCollectionsRequest {})
+            .await
+            .map(|response| response.into_inner())
+    }
+
+    pub async fn collection_info(&self, name: String) -> Result<GetCollectionInfoResponse, Status> {
+        self.collections()
+            .get(GetCollectionInfoRequest {
+                collection_name: name,
+            })
+            .await
+            .map(|response| response.into_inner())
+    }
+}
+
+#[derive(Clone)]
+struct Auth {
+    api_key: Option<String>,
+}
+
+impl Interceptor for Auth {
+    fn call(&mut self, mut req: Request<()>) -> Result<Request<()>, Status> {
+        if let Some(key) = &self.api_key {
+            // Never put the key in the status text.
+            let value = MetadataValue::try_from(key.as_str())
+                .map_err(|_| Status::invalid_argument("malformed qdrant api key"))?;
+            req.metadata_mut().insert("api-key", value);
+        }
+        Ok(req)
+    }
+}
+
+pub fn client(endpoint: &Endpoint) -> Result<Client, CallError> {
     // A poisoned lock must not abort the DuckDB process.
     let mut guard = CLIENTS
         .lock()
@@ -55,27 +165,163 @@ pub fn client(endpoint: &Endpoint) -> Result<Qdrant, CallError> {
     {
         cache.remove(&stale);
     }
-    let mut builder =
-        Qdrant::from_url(&endpoint.url).timeout(Duration::from_secs(endpoint.timeout_secs));
-    if let Some(key) = &endpoint.api_key {
-        builder = builder.api_key(key.clone());
+    let built = build_client(endpoint)?;
+    cache.insert(endpoint.clone(), built.clone());
+    Ok(built)
+}
+
+fn build_client(endpoint: &Endpoint) -> Result<Client, CallError> {
+    let uri: Uri = endpoint
+        .url
+        .parse()
+        .map_err(|err| CallError::other(format!("invalid qdrant url {}: {err}", endpoint.url)))?;
+    let timeout = Duration::from_secs(endpoint.timeout_secs);
+    let mut builder = TonicEndpoint::from(uri.clone())
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .keep_alive_while_idle(true);
+    if uri.scheme_str() == Some("https") {
+        let mut tls = ClientTlsConfig::new().with_native_roots();
+        if let Some(path) = &endpoint.ca_cert_path {
+            let pem = std::fs::read(path).map_err(|err| {
+                CallError::other(format!("cannot read qdrant_ca_cert_path {path}: {err}"))
+            })?;
+            tls = tls.ca_certificate(Certificate::from_pem(pem));
+        }
+        builder = builder
+            .tls_config(tls)
+            .map_err(|err| CallError::other(format!("qdrant TLS config failed: {err}")))?;
     }
-    let client = builder.build().map_err(|err| {
-        CallError::other(format!(
-            "qdrant connect to {} failed: {}",
-            endpoint.url,
-            explain(err)
-        ))
-    })?;
-    cache.insert(endpoint.clone(), client.clone());
-    Ok(client)
+    // Tonic's lazy channel builder spawns through hyper's Tokio executor, so it
+    // needs a Tokio runtime context even before the first request.
+    let _guard = runtime().enter();
+    let channel = if let Some(proxy) = &endpoint.proxy {
+        let proxy = parse_proxy(proxy)?;
+        builder.connect_with_connector_lazy(ProxyConnector { proxy })
+    } else {
+        builder.connect_lazy()
+    };
+    Ok(Client {
+        channel,
+        api_key: endpoint.api_key.clone(),
+    })
+}
+
+fn parse_proxy(proxy: &str) -> Result<String, CallError> {
+    let parsed = url::Url::parse(proxy)
+        .map_err(|err| CallError::other(format!("invalid qdrant_proxy URL: {err}")))?;
+    if parsed.scheme() != "http" {
+        return Err(CallError::other(
+            "qdrant_proxy must use the http:// scheme (HTTP CONNECT)",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(CallError::other(
+            "qdrant_proxy credentials are not supported",
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| CallError::other("qdrant_proxy URL has no host"))?;
+    let port = parsed.port().unwrap_or(80);
+    Ok(proxy_address(host, port))
+}
+
+fn proxy_address(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Dial an HTTP CONNECT proxy for each gRPC connection. Tonic still performs
+/// TLS on the returned stream when the endpoint URL uses https.
+struct ProxyConnector {
+    proxy: String,
+}
+
+impl Service<Uri> for ProxyConnector {
+    type Response = hyper_util::rt::TokioIo<tokio::net::TcpStream>;
+    type Error = std::io::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut TaskContext<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let proxy = self.proxy.clone();
+        Box::pin(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let host = uri.host().ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "target URI has no host")
+            })?;
+            let port = uri.port_u16().unwrap_or_else(|| {
+                if uri.scheme_str() == Some("https") {
+                    443
+                } else {
+                    80
+                }
+            });
+            let target = proxy_address(host, port);
+            let mut stream = tokio::net::TcpStream::connect(&proxy).await?;
+            let request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+            stream.write_all(request.as_bytes()).await?;
+            let mut head = Vec::with_capacity(128);
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0u8; 1];
+                stream.read_exact(&mut byte).await?;
+                head.push(byte[0]);
+                if head.len() > 8192 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "proxy response headers are too large",
+                    ));
+                }
+            }
+            let head = String::from_utf8_lossy(&head);
+            let status = head.lines().next().unwrap_or_default();
+            if !status.contains(" 200") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionAborted,
+                    format!("qdrant proxy CONNECT failed: {status}"),
+                ));
+            }
+            Ok(hyper_util::rt::TokioIo::new(stream))
+        })
+    }
+}
+
+/// Reject a request whose row limit exceeds the configured point budget.
+pub fn enforce_budget(endpoint: &Endpoint, limit: u64) -> Result<(), String> {
+    if endpoint.max_points > 0 && limit > endpoint.max_points {
+        return Err(format!(
+            "limit {limit} is above qdrant_max_points ({})",
+            endpoint.max_points
+        ));
+    }
+    Ok(())
+}
+
+/// Start an overall wall-clock deadline for a paged call, when configured.
+pub fn deadline(endpoint: &Endpoint) -> Option<Instant> {
+    (endpoint.deadline_ms > 0).then(|| Instant::now() + Duration::from_millis(endpoint.deadline_ms))
+}
+
+/// Fail the call when its overall deadline has passed.
+pub fn check_deadline(deadline: Option<Instant>) -> Result<(), String> {
+    if deadline.is_some_and(|at| Instant::now() >= at) {
+        return Err("qdrant call exceeded qdrant_deadline_ms".to_string());
+    }
+    Ok(())
 }
 
 /// Run a Qdrant call up to three times when the failure is a transient gRPC status.
 pub fn retry<T, F, Fut>(mut operation: F) -> Result<T, CallError>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = Result<T, QdrantError>>,
+    Fut: Future<Output = Result<T, Status>>,
 {
     block_on(async move {
         let mut delay = Duration::from_millis(50);
@@ -83,12 +329,12 @@ where
         loop {
             match operation().await {
                 Ok(value) => return Ok(value),
-                Err(err) if is_transient(&err) && attempt < 2 => {
+                Err(status) if is_transient(&status) && attempt < 2 => {
                     attempt += 1;
                     tokio::time::sleep(delay).await;
                     delay *= 2;
                 }
-                Err(err) => return Err(explain(err)),
+                Err(status) => return Err(explain(status)),
             }
         }
     })

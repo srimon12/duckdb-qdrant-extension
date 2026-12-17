@@ -19,14 +19,14 @@ use duckdb_neo::{
 
 use crate::CATEGORY;
 use crate::args::{
-    failure, invalid, optional_string, positive_limit, required_string, required_vector,
-    score_threshold,
+    failure, invalid, optional_hnsw_ef, optional_string, positive_limit, required_string,
+    required_vector, score_threshold,
 };
 use crate::emit::{Fetched, declare_scored, write_scored};
 use crate::run::run_pages;
 use crate::settings::{endpoint, with_payload};
 use crate::types::{
-    DEFAULT_LIMIT, QueryRequest, Scope, nearest_page, parse_filter, parse_payload_fields,
+    DEFAULT_LIMIT, QueryRequest, Scope, nearest_page, parse_payload_fields, parse_scope_filter,
 };
 
 struct QueryTable;
@@ -99,7 +99,11 @@ pub fn read_scope(
     limit_index: usize,
 ) -> Result<Scope> {
     let limit = positive_limit(arguments, limit_index, DEFAULT_LIMIT as i64)?;
-    let filter = parse_filter(&optional_string(arguments, limit_index + 1)?).map_err(invalid)?;
+    let filter = parse_scope_filter(
+        &optional_string(arguments, limit_index + 1)?,
+        &optional_string(arguments, limit_index + 8)?,
+    )
+    .map_err(invalid)?;
     let using_text = optional_string(arguments, limit_index + 2)?;
     let using = if using_text.is_empty() {
         None
@@ -115,6 +119,7 @@ pub fn read_scope(
         &optional_string(arguments, limit_index + 6)?,
         optional_i64_non_zero(arguments, limit_index + 7)?,
     )?;
+    crate::client::enforce_budget(&endpoint, limit).map_err(Error::invalid_input)?;
     Ok(Scope {
         collection,
         limit,
@@ -123,6 +128,7 @@ pub fn read_scope(
         score_threshold,
         with_payload: with_payload(context)?,
         payload_fields,
+        hnsw_ef: optional_hnsw_ef(arguments, limit_index + 9)?,
         endpoint,
     })
 }
@@ -148,6 +154,8 @@ pub fn register(extension: &Extension) -> Result<()> {
             .param(FunctionParameter::with_default("url", String::new()))
             .param(FunctionParameter::with_default("api_key", String::new()))
             .param(FunctionParameter::with_default("timeout_secs", 0_i64))
+            .param(FunctionParameter::with_default("filter_sql", String::new()))
+            .param(FunctionParameter::with_default("hnsw_ef", 0_i64))
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .description(

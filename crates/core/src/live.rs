@@ -36,6 +36,10 @@ fn endpoint() -> Option<Endpoint> {
         url,
         api_key: std::env::var("QDRANT_TEST_API_KEY").ok(),
         timeout_secs: 30,
+        ca_cert_path: None,
+        proxy: None,
+        max_points: 0,
+        deadline_ms: 0,
     })
 }
 
@@ -48,6 +52,7 @@ fn scope(endpoint: &Endpoint, collection: &str, limit: u64) -> Scope {
         score_threshold: None,
         with_payload: true,
         payload_fields: None,
+        hnsw_ef: None,
         endpoint: endpoint.clone(),
     }
 }
@@ -198,6 +203,7 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
 
     let mut nearest_scope = scope(endpoint, &name, 2);
     nearest_scope.using = Some("dense".to_string());
+    nearest_scope.hnsw_ef = Some(64);
     let nearest = run_nearest(&QueryRequest {
         scope: nearest_scope.clone(),
         vector: vec![1.0, 0.0, 0.0, 0.0],

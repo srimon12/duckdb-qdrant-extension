@@ -21,14 +21,14 @@ use duckdb_neo::{
 
 use crate::CATEGORY;
 use crate::args::{
-    bm25_weight, failure, invalid, optional_string, positive_limit, required_string,
-    score_threshold,
+    bm25_weight, failure, invalid, optional_hnsw_ef, optional_string, positive_limit,
+    required_string, score_threshold,
 };
 use crate::emit::{Fetched, declare_scored, write_scored};
 use crate::run::run_pages;
 use crate::settings::{endpoint, with_payload};
 use crate::types::{
-    DEFAULT_LIMIT, Scope, TextRequest, parse_filter, parse_payload_fields, text_page,
+    DEFAULT_LIMIT, Scope, TextRequest, parse_payload_fields, parse_scope_filter, text_page,
 };
 
 struct TextTable;
@@ -62,17 +62,22 @@ impl TableFunctionCallbacks for TextTable {
         } else {
             field_text
         };
-        Ok(TextRequest {
+        let request = TextRequest {
             scope: Scope {
                 collection,
                 limit: positive_limit(&arguments, 3, DEFAULT_LIMIT as i64)?,
-                filter: parse_filter(&optional_string(&arguments, 4)?).map_err(invalid)?,
+                filter: parse_scope_filter(
+                    &optional_string(&arguments, 4)?,
+                    &optional_string(&arguments, 12)?,
+                )
+                .map_err(invalid)?,
                 // A text query names the payload field in `using`.
                 using: Some(field),
                 score_threshold: score_threshold(&arguments, 5)?,
                 with_payload: with_payload(context)?,
                 payload_fields: parse_payload_fields(&optional_string(&arguments, 6)?)
                     .map_err(invalid)?,
+                hnsw_ef: optional_hnsw_ef(&arguments, 13)?,
                 endpoint: endpoint(
                     context,
                     &optional_string(&arguments, 7)?,
@@ -86,7 +91,10 @@ impl TableFunctionCallbacks for TextTable {
             text,
             k: bm25_weight(&arguments, 10)?,
             b: bm25_weight(&arguments, 11)?,
-        })
+        };
+        crate::client::enforce_budget(&request.scope.endpoint, request.scope.limit)
+            .map_err(invalid)?;
+        Ok(request)
     }
 
     fn exec(
@@ -137,6 +145,8 @@ pub fn register(extension: &Extension) -> Result<()> {
             .param(FunctionParameter::with_default("timeout_secs", 0_i64))
             .param(FunctionParameter::with_default("k", 1.2_f64))
             .param(FunctionParameter::with_default("b", 0.75_f64))
+            .param(FunctionParameter::with_default("filter_sql", String::new()))
+            .param(FunctionParameter::with_default("hnsw_ef", 0_i64))
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .description(

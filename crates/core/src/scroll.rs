@@ -19,13 +19,13 @@ use qdrant_client::qdrant::ScrollPointsBuilder;
 
 use crate::CATEGORY;
 use crate::args::{failure, invalid, optional_string, positive_limit, required_string};
-use crate::client::{client, retry};
+use crate::client::{check_deadline, client, deadline, enforce_budget, retry};
 use crate::emit::{Fetched, write_scroll};
 use crate::error::context;
 use crate::result::{ScrollRow, retrieved_row};
 use crate::settings::{endpoint, with_payload};
 use crate::types::{
-    DEFAULT_LIMIT, PAGE_SIZE, Scope, parse_filter, parse_payload_fields, payload_selector,
+    DEFAULT_LIMIT, PAGE_SIZE, Scope, parse_payload_fields, parse_scope_filter, payload_selector,
     point_id_text,
 };
 
@@ -61,7 +61,11 @@ impl TableFunctionCallbacks for ScrollTable {
         bind_handle.add_result_column("payload", &String::logical_type(context)?)?;
         let collection = required_string(&arguments, 0, "collection")?;
         let limit = positive_limit(&arguments, 1, DEFAULT_LIMIT as i64)?;
-        let filter = parse_filter(&optional_string(&arguments, 2)?).map_err(invalid)?;
+        let filter = parse_scope_filter(
+            &optional_string(&arguments, 2)?,
+            &optional_string(&arguments, 8)?,
+        )
+        .map_err(invalid)?;
         let offset_text = optional_string(&arguments, 3)?;
         let offset = if offset_text.is_empty() {
             None
@@ -79,19 +83,19 @@ impl TableFunctionCallbacks for ScrollTable {
                 other => other,
             },
         )?;
-        Ok(ScrollRequest {
-            scope: Scope {
-                collection,
-                limit,
-                filter,
-                using: None,
-                score_threshold: None,
-                with_payload: with_payload(context)?,
-                payload_fields,
-                endpoint,
-            },
-            offset,
-        })
+        let scope = Scope {
+            collection,
+            limit,
+            filter,
+            using: None,
+            score_threshold: None,
+            with_payload: with_payload(context)?,
+            payload_fields,
+            hnsw_ef: None,
+            endpoint,
+        };
+        crate::client::enforce_budget(&scope.endpoint, scope.limit).map_err(invalid)?;
+        Ok(ScrollRequest { scope, offset })
     }
 
     fn exec(
@@ -119,6 +123,8 @@ impl TableFunctionCallbacks for ScrollTable {
 
 pub fn run_scroll(request: &ScrollRequest) -> std::result::Result<Vec<ScrollRow>, String> {
     let scope = &request.scope;
+    enforce_budget(&scope.endpoint, scope.limit)?;
+    let deadline_at = deadline(&scope.endpoint);
     let qdrant = client(&scope.endpoint)?;
     let mut rows = Vec::new();
     let mut offset = request
@@ -127,6 +133,7 @@ pub fn run_scroll(request: &ScrollRequest) -> std::result::Result<Vec<ScrollRow>
         .map(|text| point_id_text(&text))
         .transpose()?;
     while (rows.len() as u64) < scope.limit {
+        check_deadline(deadline_at)?;
         let size = (scope.limit - rows.len() as u64).min(PAGE_SIZE);
         let page_limit = u32::try_from(size).unwrap_or(u32::MAX);
         let mut request = ScrollPointsBuilder::new(scope.collection.clone())
@@ -181,6 +188,7 @@ pub fn register(extension: &Extension) -> Result<()> {
             .param(FunctionParameter::with_default("url", String::new()))
             .param(FunctionParameter::with_default("api_key", String::new()))
             .param(FunctionParameter::with_default("timeout_secs", 0_i64))
+            .param(FunctionParameter::with_default("filter_sql", String::new()))
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .description(

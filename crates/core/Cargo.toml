@@ -5,7 +5,10 @@ edition.workspace = true
 
 [dependencies]
 duckdb-neo.workspace = true
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 qdrant-client = "=1.20.0"
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util"] }
 tonic = "0.14"
+tower-service = "0.3"
+url = "2"

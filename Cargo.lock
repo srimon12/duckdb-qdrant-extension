@@ -1102,10 +1102,13 @@ name = "qdrant_core"
 version = "0.1.0"
 dependencies = [
  "duckdb-neo",
+ "hyper-util",
  "qdrant-client",
  "serde_json",
  "tokio",
  "tonic",
+ "tower-service",
+ "url",
 ]
 
 [[package]]

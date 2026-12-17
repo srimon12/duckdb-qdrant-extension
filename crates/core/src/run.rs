@@ -3,7 +3,7 @@
 
 use qdrant_client::qdrant::QueryPointsBuilder;
 
-use crate::client::{client, retry};
+use crate::client::{check_deadline, client, deadline, enforce_budget, retry};
 use crate::error::context;
 use crate::result::{QueryRow, scored_rows};
 use crate::types::{PAGE_SIZE, Scope};
@@ -13,10 +13,13 @@ pub fn run_pages(
     operation: &str,
     mut page: impl FnMut(u64, u64) -> QueryPointsBuilder,
 ) -> Result<Vec<QueryRow>, String> {
+    enforce_budget(&scope.endpoint, scope.limit)?;
+    let deadline = deadline(&scope.endpoint);
     let qdrant = client(&scope.endpoint)?;
     let mut rows = Vec::new();
     let mut offset = 0u64;
     while (rows.len() as u64) < scope.limit {
+        check_deadline(deadline)?;
         let size = (scope.limit - rows.len() as u64).min(PAGE_SIZE);
         let request = page(offset, size).build();
         let response = retry(|| {

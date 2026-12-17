@@ -67,6 +67,15 @@ pub fn score_threshold(arguments: &BindArguments<'_>, index: usize) -> Result<Op
         .filter(|value| value.is_finite()))
 }
 
+/// An explicit HNSW beam size. 0 keeps Qdrant's default.
+pub fn optional_hnsw_ef(arguments: &BindArguments<'_>, index: usize) -> Result<Option<u64>> {
+    match optional_i64(arguments, index)? {
+        None | Some(0) => Ok(None),
+        Some(value) if value > 0 => Ok(Some(value as u64)),
+        Some(_) => Err(Error::invalid_input("hnsw_ef must be zero or greater")),
+    }
+}
+
 /// A BM25 `k` or `b`. `NaN` and 0 mean "send no value", so Qdrant keeps its default.
 pub fn bm25_weight(arguments: &BindArguments<'_>, index: usize) -> Result<Option<f32>> {
     Ok(optional_f64(arguments, index)?

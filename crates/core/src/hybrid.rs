@@ -18,11 +18,14 @@ use duckdb_neo::{
 };
 
 use crate::CATEGORY;
-use crate::args::{failure, invalid, optional_string, required_string, required_vector};
+use crate::args::{
+    failure, invalid, optional_hnsw_ef, optional_string, required_string, required_vector,
+};
 use crate::emit::{Fetched, declare_scored, write_scored};
 use crate::run::run_pages;
 use crate::types::{
-    HybridRequest, HybridTextRequest, hybrid_query, hybrid_text_query, parse_fusion, parse_sparse,
+    HybridRequest, HybridTextRequest, hybrid_query, hybrid_text_query, parse_fusion,
+    parse_payload_fields, parse_scope_filter, parse_sparse,
 };
 
 struct HybridTable;
@@ -63,13 +66,17 @@ impl TableFunctionCallbacks for HybridTable {
         let scope = crate::types::Scope {
             collection,
             limit: crate::args::positive_limit(&arguments, 4, 10)?,
-            filter: crate::types::parse_filter(&optional_string(&arguments, 6)?)
-                .map_err(invalid)?,
+            filter: parse_scope_filter(
+                &optional_string(&arguments, 6)?,
+                &optional_string(&arguments, 14)?,
+            )
+            .map_err(invalid)?,
             using: None,
             score_threshold: crate::args::score_threshold(&arguments, 9)?,
             with_payload: crate::settings::with_payload(context)?,
-            payload_fields: crate::types::parse_payload_fields(&optional_string(&arguments, 10)?)
+            payload_fields: parse_payload_fields(&optional_string(&arguments, 10)?)
                 .map_err(invalid)?,
+            hnsw_ef: optional_hnsw_ef(&arguments, 15)?,
             endpoint: crate::settings::endpoint(
                 context,
                 &optional_string(&arguments, 11)?,
@@ -93,6 +100,8 @@ impl TableFunctionCallbacks for HybridTable {
             sparse_using_text
         };
         let prefetch_limit = prefetch_raw as u64;
+        crate::client::enforce_budget(&scope.endpoint, scope.limit.max(prefetch_limit))
+            .map_err(invalid)?;
         Ok(HybridRequest {
             scope,
             dense,
@@ -187,13 +196,17 @@ impl TableFunctionCallbacks for HybridTextTable {
         let scope = crate::types::Scope {
             collection,
             limit: crate::args::positive_limit(&arguments, 7, 10)?,
-            filter: crate::types::parse_filter(&optional_string(&arguments, 8)?)
-                .map_err(invalid)?,
+            filter: parse_scope_filter(
+                &optional_string(&arguments, 8)?,
+                &optional_string(&arguments, 14)?,
+            )
+            .map_err(invalid)?,
             using: None,
             score_threshold: crate::args::score_threshold(&arguments, 9)?,
             with_payload: crate::settings::with_payload(context)?,
-            payload_fields: crate::types::parse_payload_fields(&optional_string(&arguments, 10)?)
+            payload_fields: parse_payload_fields(&optional_string(&arguments, 10)?)
                 .map_err(invalid)?,
+            hnsw_ef: optional_hnsw_ef(&arguments, 15)?,
             endpoint: crate::settings::endpoint(
                 context,
                 &optional_string(&arguments, 11)?,
@@ -204,6 +217,8 @@ impl TableFunctionCallbacks for HybridTextTable {
                 },
             )?,
         };
+        crate::client::enforce_budget(&scope.endpoint, scope.limit.max(prefetch_raw as u64))
+            .map_err(invalid)?;
         Ok(HybridTextRequest {
             scope,
             dense,
@@ -270,6 +285,8 @@ pub fn register(extension: &Extension) -> Result<()> {
             .param(FunctionParameter::with_default("url", String::new()))
             .param(FunctionParameter::with_default("api_key", String::new()))
             .param(FunctionParameter::with_default("timeout_secs", 0_i64))
+            .param(FunctionParameter::with_default("filter_sql", String::new()))
+            .param(FunctionParameter::with_default("hnsw_ef", 0_i64))
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .description("Hybrid dense and sparse search fused with RRF or DBSF.")
@@ -300,6 +317,8 @@ pub fn register(extension: &Extension) -> Result<()> {
             .param(FunctionParameter::with_default("url", String::new()))
             .param(FunctionParameter::with_default("api_key", String::new()))
             .param(FunctionParameter::with_default("timeout_secs", 0_i64))
+            .param(FunctionParameter::with_default("filter_sql", String::new()))
+            .param(FunctionParameter::with_default("hnsw_ef", 0_i64))
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .description(

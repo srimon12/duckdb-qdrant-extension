@@ -174,9 +174,22 @@ SET qdrant_url = 'http://localhost:6334';
 SET qdrant_api_key = '';
 SET qdrant_timeout_secs = 30;
 SET qdrant_with_payload = true;
+SET qdrant_allow_hosts = '';            -- host, host:port, or *.domain entries
+SET qdrant_allow_insecure_http = false; -- non-loopback http:// needs true
+SET qdrant_ca_cert_path = '';           -- extra PEM CA bundle for https
+SET qdrant_proxy = '';                  -- http://host:port HTTP CONNECT proxy
+SET qdrant_allow_writes = false;        -- read-only by default
+SET qdrant_max_points = 100000;         -- per-call row budget; 0 disables
+SET qdrant_deadline_ms = 0;             -- overall paged-call deadline; 0 disables
 ```
 
-`qdrant_url` and `qdrant_api_key` default to `QDRANT_URL` and `QDRANT_API_KEY` at load. An empty key sends no key. The extension does not write the key into errors. A key typed in SQL stays in the query text, so prefer the setting.
+`qdrant_url` and `qdrant_api_key` default to `QDRANT_URL` and `QDRANT_API_KEY` at load. An empty key sends no key. `qdrant_api_key` is redacted: DuckDB stores and returns an opaque `qdrant-key-redacted:<n>` token, and the real key stays in a process-local registry. The extension never writes the key into errors. A key passed as a function argument is still part of your SQL text; prefer the setting.
+
+Endpoint checks reject non-`http(s)` schemes, credentials in the URL, query/fragment/path suffixes, hosts outside a non-empty `qdrant_allow_hosts`, and plaintext `http://` to non-loopback hosts unless `qdrant_allow_insecure_http = true`. `https://` uses native roots plus `qdrant_ca_cert_path` when set (or `QDRANT_CA_CERT_PATH`). `qdrant_proxy` (`QDRANT_PROXY`) routes gRPC over an HTTP CONNECT proxy without credentials; TLS is still negotiated end to end. Writes (`qdrant_upsert`, `qdrant_upsert_one`) fail until `qdrant_allow_writes = true` (or `QDRANT_ALLOW_WRITES=1`).
+
+Each paged call checks `qdrant_max_points` before work and `qdrant_deadline_ms` between pages; the per-RPC timeout remains `qdrant_timeout_secs` / `timeout_secs`.
+
+DuckDB's C API v2 has no secret-manager registration hook, so `CREATE SECRET ... TYPE qdrant` cannot be added without an upstream API change. It also has no storage/catalog `ATTACH` extension hook, so typed joins use the `qdrant_scan` table function instead of an attached catalog.
 
 Search rows are always `id` VARCHAR, `score` DOUBLE, and `payload` VARCHAR. `id` is the decimal form of a numeric point id, or the UUID text. `payload` is one JSON object. `qdrant_batch` puts `query_index` BIGINT first, because one call answers many queries.
 
@@ -217,6 +230,47 @@ SELECT * FROM qdrant_hybrid(
 
 Filters use the Qdrant JSON shape: `must`, `should`, `must_not`, `min_should`, field `match`, field `range`, `has_id`, `is_empty`, `is_null`, `has_vector`, and `nested`. An unknown field is an error. It is not dropped.
 
+`filter_sql` lowers a checked SQL-like expression to the same Qdrant filter, for callers that prefer not to write JSON. Pass either `filter` or `filter_sql`, not both. Supported predicates are `field = value`, `!=`/`<>`, `<`, `<=`, `>`, `>=`, `IN (...)`, `BETWEEN a AND b`, `IS [NOT] NULL`, `IS [NOT] EMPTY`, plus `AND`, `OR`, `NOT`, and parentheses:
+
+```sql
+SELECT * FROM qdrant_query(
+  collection := 'articles',
+  query := [0.1, 0.2, 0.3]::DOUBLE[],
+  "limit" := 50,
+  filter_sql := 'year >= 2024 AND color = ''blue'' AND tag IN (''news'', ''docs'')',
+  "using" := 'dense',
+  hnsw_ef := 128
+);
+```
+
+`hnsw_ef` sets the Qdrant search-parameter beam size on dense queries (default 0 keeps the server default). `qdrant_raw_query` is a checked JSON request form for the same controls; it validates keys and types before sending and caps `limit` at 128:
+
+```sql
+SELECT id, score FROM qdrant_raw_query(
+  collection := 'articles',
+  request := '{"query":[0.1,0.2,0.3],"using":"dense","limit":5,"params":{"hnsw_ef":128,"exact":true},"filter_sql":"year >= 2024"}'
+);
+```
+
+### Typed scan for joins
+
+`qdrant_scan` returns typed payload columns for joins, `GROUP BY`, and filters. `fields` is `name TYPE, ...` or a JSON object; supported types are `VARCHAR`, `BIGINT`, `DOUBLE`, and `BOOLEAN`. Rows start with `_qdrant_id VARCHAR` and nullable `_qdrant_score DOUBLE` (NULL when scanning without a query vector). Pass a vector in `query` for nearest search, or leave it empty to scroll. Projection pushdown fetches only the payload fields used by the query:
+
+```sql
+SELECT s.year, count(*) AS n
+FROM qdrant_scan(
+  collection := 'articles',
+  fields := 'year BIGINT, color VARCHAR, title VARCHAR',
+  filter_sql := 'year >= 2024',
+  "limit" := 1000
+) s
+JOIN product_dim d ON s._qdrant_id = d.id
+GROUP BY s.year
+ORDER BY s.year;
+```
+
+`qdrant_scan` also accepts `using`, `score_threshold`, `hnsw_ef`, `filter`, `filter_sql`, `url`, `api_key`, and `timeout_secs`.
+
 ### Phase 2
 
 Phase 2 is still a read. It adds the other universal-query forms, plus the controls that apply to every search.
@@ -253,7 +307,8 @@ Phase 3 does not score vectors.
 
 The upsert pair is frozen. `qdrant_upsert` and `qdrant_upsert_one` stay in the
 code for tests and small writes. They are not a loader: a snapshot or the source
-pipeline owns bulk load.
+pipeline owns bulk load. Both are refused unless `SET qdrant_allow_writes = true`
+(or `QDRANT_ALLOW_WRITES=1`).
 
 ```sql
 SELECT * FROM qdrant_collection_info(collection := 'articles');
@@ -404,7 +459,7 @@ Collection create and delete, point delete, payload updates, shard and cluster a
 
 ## Tests
 
-`cargo test --workspace` runs the parser and timestamp tests. It skips the live test unless `QDRANT_TEST_URL` is the gRPC address.
+`cargo test --workspace` runs the parser, settings, filter lowering, raw-request, and timestamp tests. It skips the live test unless `QDRANT_TEST_URL` is the gRPC address.
 
 ```text
 $env:QDRANT_TEST_URL = 'http://127.0.0.1:6334'
@@ -421,4 +476,7 @@ DUCKDB_CLI=/path/to/duckdb bash scripts/test-repository-e2e.sh build/debug/exten
 The live test creates a throwaway collection, runs phase 2, phase 3, BM25,
 `qdrant_batch` dense and text parity against the single-query calls, and
 `qdrant_hybrid_text`, then deletes the collection. It also checks fused paging
-past 128 rows and that a batch limit above 128 fails.
+past 128 rows, `hnsw_ef`, and that a batch limit above 128 fails. The
+follow-up SQL smoke test covers token redaction, allowlist and plaintext-http
+rejection, `filter_sql`, `qdrant_scan` projection plus `GROUP BY`, write gating,
+`qdrant_max_points`, checked `qdrant_raw_query`, and an HTTP CONNECT proxy.

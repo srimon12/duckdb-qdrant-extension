@@ -18,8 +18,10 @@ WHERE function_name IN (
     'qdrant_scroll',
     'qdrant_collections',
     'qdrant_collection_info',
+    'qdrant_scan',
+    'qdrant_raw_query',
     'qdrant_upsert',
     'qdrant_upsert_one'
 );
 ----
-13
+15

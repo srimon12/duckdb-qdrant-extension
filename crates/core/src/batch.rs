@@ -23,17 +23,17 @@ use qdrant_client::qdrant::QueryBatchPointsBuilder;
 
 use crate::CATEGORY;
 use crate::args::{
-    bm25_weight, failure, invalid, optional_string, positive_limit, required_string,
-    score_threshold,
+    bm25_weight, failure, invalid, optional_hnsw_ef, optional_string, positive_limit,
+    required_string, score_threshold,
 };
-use crate::client::{client, retry};
+use crate::client::{check_deadline, client, deadline, enforce_budget, retry};
 use crate::emit::{Fetched, declare_batch, write_batch};
 use crate::error::context;
 use crate::result::{BatchRow, scored_rows};
 use crate::settings::{endpoint, with_payload};
 use crate::types::{
     BatchMode, BatchRequest, DEFAULT_LIMIT, Scope, batch_limit, batch_queries, parse_batch_mode,
-    parse_batch_queries, parse_filter, parse_payload_fields,
+    parse_batch_queries, parse_payload_fields, parse_scope_filter,
 };
 
 struct BatchTable;
@@ -89,26 +89,37 @@ impl TableFunctionCallbacks for BatchTable {
             BatchMode::Dense => Some(using_text),
         };
         let queries = parse_batch_queries(&queries_json, mode, k, b).map_err(invalid)?;
+        let batch_scope = Scope {
+            collection,
+            limit,
+            filter: parse_scope_filter(
+                &optional_string(&arguments, 8)?,
+                &optional_string(&arguments, 14)?,
+            )
+            .map_err(invalid)?,
+            using,
+            score_threshold: score_threshold(&arguments, 9)?,
+            with_payload: with_payload(context)?,
+            payload_fields: parse_payload_fields(&optional_string(&arguments, 10)?)
+                .map_err(invalid)?,
+            hnsw_ef: optional_hnsw_ef(&arguments, 15)?,
+            endpoint: endpoint(
+                context,
+                &optional_string(&arguments, 11)?,
+                &optional_string(&arguments, 12)?,
+                match crate::args::optional_i64(&arguments, 13)? {
+                    Some(0) => None,
+                    other => other,
+                },
+            )?,
+        };
+        crate::client::enforce_budget(
+            &batch_scope.endpoint,
+            limit.saturating_mul(queries.len() as u64),
+        )
+        .map_err(invalid)?;
         Ok(BatchRequest {
-            scope: Scope {
-                collection,
-                limit,
-                filter: parse_filter(&optional_string(&arguments, 8)?).map_err(invalid)?,
-                using,
-                score_threshold: score_threshold(&arguments, 9)?,
-                with_payload: with_payload(context)?,
-                payload_fields: parse_payload_fields(&optional_string(&arguments, 10)?)
-                    .map_err(invalid)?,
-                endpoint: endpoint(
-                    context,
-                    &optional_string(&arguments, 11)?,
-                    &optional_string(&arguments, 12)?,
-                    match crate::args::optional_i64(&arguments, 13)? {
-                        Some(0) => None,
-                        other => other,
-                    },
-                )?,
-            },
+            scope: batch_scope,
             queries,
         })
     }
@@ -139,6 +150,12 @@ impl TableFunctionCallbacks for BatchTable {
 pub fn run_batch(request: &BatchRequest) -> std::result::Result<Vec<BatchRow>, String> {
     let scope = &request.scope;
     batch_limit(scope.limit)?;
+    enforce_budget(
+        &scope.endpoint,
+        scope.limit.saturating_mul(request.queries.len() as u64),
+    )?;
+    let deadline_at = deadline(&scope.endpoint);
+    check_deadline(deadline_at)?;
     let qdrant = client(&scope.endpoint)?;
     let batch = QueryBatchPointsBuilder::new(
         scope.collection.clone(),
@@ -151,6 +168,7 @@ pub fn run_batch(request: &BatchRequest) -> std::result::Result<Vec<BatchRow>, S
         async move { qdrant.query_batch(batch).await }
     })
     .map_err(|err| context("qdrant_batch", &scope.collection, err))?;
+    check_deadline(deadline_at)?;
     let mut rows = Vec::new();
     for (query_index, result) in response.result.into_iter().enumerate() {
         for row in scored_rows(result.result)
@@ -185,6 +203,8 @@ pub fn register(extension: &Extension) -> Result<()> {
             .param(FunctionParameter::with_default("url", String::new()))
             .param(FunctionParameter::with_default("api_key", String::new()))
             .param(FunctionParameter::with_default("timeout_secs", 0_i64))
+            .param(FunctionParameter::with_default("filter_sql", String::new()))
+            .param(FunctionParameter::with_default("hnsw_ef", 0_i64))
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .description(
