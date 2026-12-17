@@ -42,6 +42,9 @@ fn endpoint() -> Option<Endpoint> {
         proxy: None,
         max_points: 0,
         deadline_ms: 0,
+        max_request_bytes: 0,
+        max_response_bytes: 0,
+        max_concurrent_calls: 0,
     })
 }
 
@@ -286,6 +289,8 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
         text_field: "body".to_string(),
         fusion: Fusion::Rrf,
         prefetch_limit: 10,
+        k: Some(1.5),
+        b: Some(0.5),
     })?;
     assert!(
         !hybrid_text.is_empty(),
@@ -457,6 +462,14 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
     let typed_scroll = run_typed(&scroll_bind, &["year".to_string(), "meta.kind".to_string()])?;
     assert_eq!(typed_scroll.len(), 4);
     assert!(typed_scroll.iter().all(|row| row.score.is_none()));
+    // count(*) projects zero payload columns; the scan still returns every row.
+    let zero_projection = run_typed(&scroll_bind, &[])?;
+    assert_eq!(zero_projection.len(), 4);
+    assert!(
+        zero_projection
+            .iter()
+            .all(|row| row.payload.is_empty() && row.score.is_none())
+    );
     let first = typed_scroll
         .iter()
         .find(|row| row.id == "0")
@@ -509,6 +522,50 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
         "{raw_budget_error}"
     );
 
+    let mut upsert_limited = endpoint.clone();
+    upsert_limited.max_points = 1;
+    let upsert_budget_error = upsert_batch(&UpsertBind {
+        collection: name.clone(),
+        ids: vec!["900".to_string(), "901".to_string()],
+        vectors: vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+        payloads: vec!["{}".to_string(), "{}".to_string()],
+        using: Some("dense".to_string()),
+        endpoint: upsert_limited,
+    })
+    .expect_err("an upsert batch above qdrant_max_points must fail");
+    assert!(
+        upsert_budget_error.contains("qdrant_max_points"),
+        "{upsert_budget_error}"
+    );
+
+    let mut response_limited = endpoint.clone();
+    response_limited.max_response_bytes = 32;
+    let mut response_scope = scope(&response_limited, &name, 1);
+    response_scope.using = Some("dense".to_string());
+    let response_error = run_nearest(&QueryRequest {
+        scope: response_scope,
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+    })
+    .expect_err("a tiny response budget must fail");
+    assert!(
+        response_error.contains("qdrant_max_response_bytes"),
+        "{response_error}"
+    );
+
+    let mut request_limited = endpoint.clone();
+    request_limited.max_request_bytes = 16;
+    let mut request_scope = scope(&request_limited, &name, 1);
+    request_scope.using = Some("dense".to_string());
+    let request_error = run_nearest(&QueryRequest {
+        scope: request_scope,
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+    })
+    .expect_err("a tiny request budget must fail");
+    assert!(
+        request_error.contains("qdrant_max_request_bytes"),
+        "{request_error}"
+    );
+
     let info_client = client.clone();
     let info_name = name.clone();
     let info = block_on(async move { info_client.collection_info(info_name).await })
@@ -545,6 +602,22 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
         "large limits must cross the 128-row page"
     );
 
+    // Qdrant filter semantics caveat: NOT and != also match points where the
+    // field is missing. The bulk points have no `color` field.
+    let mut missing_field_scope = scope(endpoint, &name, 5);
+    missing_field_scope.using = Some("dense".to_string());
+    missing_field_scope.filter = parse_filter_sql("NOT color = 'red'")?;
+    let missing_field_rows = run_nearest(&QueryRequest {
+        scope: missing_field_scope,
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+    })?;
+    assert!(!missing_field_rows.is_empty());
+    assert!(
+        missing_field_rows
+            .iter()
+            .all(|row| !row.payload.contains("\"color\""))
+    );
+
     let hybrid_paged = run_hybrid_text(&HybridTextRequest {
         scope: scope(endpoint, &name, 130),
         dense: vec![1.0, 0.0, 0.0, 0.0],
@@ -555,6 +628,8 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
         text_field: "body".to_string(),
         fusion: Fusion::Rrf,
         prefetch_limit: 100,
+        k: None,
+        b: None,
     })?;
     let distinct: std::collections::HashSet<&str> =
         hybrid_paged.iter().map(|row| row.id.as_str()).collect();

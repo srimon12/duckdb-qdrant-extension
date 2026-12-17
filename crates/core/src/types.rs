@@ -20,6 +20,11 @@ pub const DEFAULT_URL: &str = "http://localhost:6334";
 pub const DEFAULT_LIMIT: u64 = 10;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const PAGE_SIZE: u64 = 128;
+pub const DEFAULT_MAX_POINTS: u64 = 100_000;
+pub const DEFAULT_DEADLINE_MS: u64 = 300_000;
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_CONCURRENT_CALLS: u64 = 8;
 
 #[derive(Clone)]
 pub struct Scope {
@@ -68,6 +73,8 @@ pub struct HybridTextRequest {
     pub text_field: String,
     pub fusion: Fusion,
     pub prefetch_limit: u64,
+    pub k: Option<f32>,
+    pub b: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -227,7 +234,7 @@ pub fn hybrid_text_query(request: &HybridTextRequest, offset: u64) -> QueryPoint
     }
     let text = PrefetchQueryBuilder::default()
         .using(request.text_field.clone())
-        .query(text_query(&request.text, None, None))
+        .query(text_query(&request.text, request.k, request.b))
         .limit(request.prefetch_limit);
     decorate(
         &request.scope,
@@ -955,6 +962,9 @@ mod tests {
                     proxy: None,
                     max_points: 0,
                     deadline_ms: 0,
+                    max_request_bytes: 0,
+                    max_response_bytes: 0,
+                    max_concurrent_calls: 0,
                 },
             },
             text: "cashew granola bars".to_string(),
@@ -998,6 +1008,9 @@ mod tests {
                 proxy: None,
                 max_points: 0,
                 deadline_ms: 0,
+                max_request_bytes: 0,
+                max_response_bytes: 0,
+                max_concurrent_calls: 0,
             },
         }
     }
@@ -1097,6 +1110,8 @@ mod tests {
             text_field: "text".to_string(),
             fusion: Fusion::Rrf,
             prefetch_limit: 100,
+            k: Some(1.5),
+            b: Some(0.5),
         };
         let query = hybrid_text_query(&request, 128).build();
         assert_eq!(query.prefetch.len(), 2);
@@ -1111,13 +1126,23 @@ mod tests {
         assert_eq!(query.prefetch[1].using.as_deref(), Some("text"));
         assert_eq!(query.prefetch[1].limit, Some(100));
         assert_eq!(query.offset, Some(128));
-        assert!(matches!(
-            query.prefetch[1]
-                .query
-                .as_ref()
-                .and_then(|query| query.variant.as_ref()),
-            Some(query::Variant::Text(_))
-        ));
+        let text_prefetch = query.prefetch[1]
+            .query
+            .as_ref()
+            .and_then(|query| query.variant.as_ref());
+        assert!(matches!(text_prefetch, Some(query::Variant::Text(_))));
+        let Some(query::Variant::Text(text_query)) = text_prefetch else {
+            panic!("expected a text prefetch");
+        };
+        assert_eq!(
+            text_query.scoring,
+            Some(qdrant_client::qdrant::text_query::Scoring::Bm25(
+                Bm25Params {
+                    k: Some(1.5),
+                    b: Some(0.5),
+                }
+            ))
+        );
         assert!(matches!(
             query.query.and_then(|query| query.variant),
             Some(query::Variant::Fusion(_))
@@ -1144,6 +1169,9 @@ mod tests {
                     proxy: None,
                     max_points: 0,
                     deadline_ms: 0,
+                    max_request_bytes: 0,
+                    max_response_bytes: 0,
+                    max_concurrent_calls: 0,
                 },
             },
             vector: vec![0.1, 0.2],

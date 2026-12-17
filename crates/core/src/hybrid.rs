@@ -19,7 +19,8 @@ use duckdb_neo::{
 
 use crate::CATEGORY;
 use crate::args::{
-    failure, invalid, optional_hnsw_ef, optional_string, required_string, required_vector,
+    bm25_weight, failure, invalid, optional_hnsw_ef, optional_string, required_string,
+    required_vector, validate_bm25,
 };
 use crate::emit::{Fetched, declare_scored, write_scored};
 use crate::run::run_pages;
@@ -218,6 +219,9 @@ impl TableFunctionCallbacks for HybridTextTable {
                 },
             )?,
         };
+        let k = bm25_weight(&arguments, 16)?;
+        let b = bm25_weight(&arguments, 17)?;
+        validate_bm25(k, b)?;
         crate::client::enforce_budget(&scope.endpoint, scope.limit.max(prefetch_raw as u64))
             .map_err(invalid)?;
         Ok(HybridTextRequest {
@@ -228,6 +232,8 @@ impl TableFunctionCallbacks for HybridTextTable {
             text_field,
             fusion,
             prefetch_limit: prefetch_raw as u64,
+            k,
+            b,
         })
     }
 
@@ -321,10 +327,12 @@ pub fn register(extension: &Extension) -> Result<()> {
             .param(FunctionParameter::with_default("timeout_secs", 0_i64))
             .param(FunctionParameter::with_default("filter_sql", String::new()))
             .param(FunctionParameter::with_default("hnsw_ef", 0_i64))
+            .param(FunctionParameter::with_default("k", 1.2_f64))
+            .param(FunctionParameter::with_default("b", 0.75_f64))
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .description(
-                        "Dense and BM25 text prefetch fused on the server with RRF or DBSF. No sparse vector. Returns id, score, and payload JSON.",
+                        "Dense and BM25 text prefetch fused on the server with RRF or DBSF. No sparse vector. k and b tune BM25 on the text leg (defaults 1.2 and 0.75; NaN or 0 sends no value). Returns id, score, and payload JSON.",
                     )
                     .add_example(
                         "RRF over dense and text",

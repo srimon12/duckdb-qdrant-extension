@@ -3,7 +3,7 @@
 `qdrant` is a third-party extension. Before DuckDB 2.0 the only way to load it
 was `-unsigned`, which turns off signature checks for **every** extension in
 that session. DuckDB 2.0 adds a third trust set, user-provided keys, and this
-repository uses it. The published extension installs and loads without
+repository uses it. A signed repository extension installs and loads without
 `-unsigned`, and every other extension keeps its own signature check.
 
 This document describes the format, the scripts, the tree to upload, the
@@ -203,7 +203,7 @@ then fails on the wrong bytes. `Content-Type: application/gzip` is fine.
 
 ## Hosting
 
-The release workflow serves the tree from GitHub Pages at:
+The release workflow is configured to serve the tree from GitHub Pages at:
 
 ```text
 https://srimon12.github.io/duckdb-qdrant-extension
@@ -365,10 +365,11 @@ Trimmed to the rows that apply to this repository on DuckDB 2.0.1.
   CLI against a local directory repository built from an ephemeral key, using
   a temporary home directory; local signed-file rejection, wrong pinned-key
   rejection, keyless registration, `INSTALL AND LOAD`, `duckdb_extensions()`
-  fingerprint, later-session `LOAD`, tampered-byte rejection, and bind-time SQL
-  checks for settings validation, API-key redaction and token reuse, default
-  write denial, raw-request whitelist errors, typed field validation, and the
-  point budget.
+  fingerprint, later-session `LOAD`, tampered-byte rejection, documented
+  budget defaults, and bind-time SQL checks for settings validation, API-key
+  redaction and token reuse, default write denial, upsert budget, raw-request
+  whitelist errors, typed field validation, invalid CA bundles, deadline
+  errors, and the point budget.
 - `cargo test --workspace` and the live test against `qdrant/qdrant:v1.20.4`
   (see the CI workflow).
 
@@ -376,6 +377,9 @@ Trimmed to the rows that apply to this repository on DuckDB 2.0.1.
 
 - A live `INSTALL` from the GitHub Pages URL. The branch does not publish
   Pages or push a tag; the URL works after the manual release steps above.
+- Live TLS validation with `qdrant_ca_cert_path` or TLS through `qdrant_proxy`
+  against a TLS-enabled Qdrant. CA PEM/DER parsing, endpoint validation, and
+  HTTP CONNECT forwarding are covered by unit/config and local proxy checks only.
 - Host-based registration (`CREATE EXTENSION REPOSITORY <domain>`). A project
   Pages site is not a domain root; use a custom domain root to test it.
 - `s3://` repository prefixes and private buckets. The default is a public

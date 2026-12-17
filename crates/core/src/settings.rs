@@ -20,7 +20,10 @@ use duckdb_neo::{
 use url::Url;
 
 use crate::client::Endpoint;
-use crate::types::{DEFAULT_TIMEOUT_SECS, DEFAULT_URL};
+use crate::types::{
+    DEFAULT_DEADLINE_MS, DEFAULT_MAX_CONCURRENT_CALLS, DEFAULT_MAX_POINTS,
+    DEFAULT_MAX_REQUEST_BYTES, DEFAULT_MAX_RESPONSE_BYTES, DEFAULT_TIMEOUT_SECS, DEFAULT_URL,
+};
 
 const KEY_PREFIX: &str = "qdrant-key-redacted:";
 /// Distinct keys kept in the process-local registry. Reusing a key or its token
@@ -358,17 +361,47 @@ pub fn register(extension: &Extension) -> Result<()> {
         i64::logical_type(extension)?,
         AcceptCount,
     )
-    .default_value((100_000_i64).value(extension)?)
+    .default_value((DEFAULT_MAX_POINTS as i64).value(extension)?)
     .default_scope(SettingScope::Session)
     .register(extension)?;
 
     CustomOptionBuilder::new(
         "qdrant_deadline_ms",
-        "Overall wall-clock deadline for paged calls in milliseconds. 0 disables it.",
+        "Overall wall-clock deadline for a call in milliseconds. Default 300000; 0 disables it.",
         i64::logical_type(extension)?,
         AcceptCount,
     )
-    .default_value(0_i64.value(extension)?)
+    .default_value((DEFAULT_DEADLINE_MS as i64).value(extension)?)
+    .default_scope(SettingScope::Session)
+    .register(extension)?;
+
+    CustomOptionBuilder::new(
+        "qdrant_max_request_bytes",
+        "Maximum encoded gRPC request size in bytes. 0 disables the limit.",
+        i64::logical_type(extension)?,
+        AcceptCount,
+    )
+    .default_value((DEFAULT_MAX_REQUEST_BYTES as i64).value(extension)?)
+    .default_scope(SettingScope::Session)
+    .register(extension)?;
+
+    CustomOptionBuilder::new(
+        "qdrant_max_response_bytes",
+        "Maximum decoded gRPC response size in bytes. 0 disables the limit.",
+        i64::logical_type(extension)?,
+        AcceptCount,
+    )
+    .default_value((DEFAULT_MAX_RESPONSE_BYTES as i64).value(extension)?)
+    .default_scope(SettingScope::Session)
+    .register(extension)?;
+
+    CustomOptionBuilder::new(
+        "qdrant_max_concurrent_calls",
+        "Maximum in-flight Qdrant RPCs for this limit value. Default 8; 0 disables the limiter.",
+        i64::logical_type(extension)?,
+        AcceptCount,
+    )
+    .default_value((DEFAULT_MAX_CONCURRENT_CALLS as i64).value(extension)?)
     .default_scope(SettingScope::Session)
     .register(extension)?;
     Ok(())
@@ -478,6 +511,9 @@ fn normalized_url_host(url: &Url) -> String {
 }
 
 fn parse_allow_hosts(text: &str) -> std::result::Result<Vec<HostPattern>, String> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
     let mut patterns = Vec::new();
     for raw_entry in text.split(',') {
         let entry = raw_entry.trim();
@@ -535,6 +571,9 @@ fn parse_allow_hosts(text: &str) -> std::result::Result<Vec<HostPattern>, String
             host,
             port,
         });
+    }
+    if patterns.is_empty() {
+        return Err("qdrant_allow_hosts must contain at least one host".to_string());
     }
     Ok(patterns)
 }
@@ -685,16 +724,39 @@ pub fn endpoint(
     if !proxy.is_empty() {
         validate_proxy(&proxy).map_err(Error::invalid_input)?;
     }
-    let max_points = setting_i64(context, "qdrant_max_points")?.unwrap_or(100_000);
+    let max_points =
+        setting_i64(context, "qdrant_max_points")?.unwrap_or(DEFAULT_MAX_POINTS as i64);
     if max_points < 0 {
         return Err(Error::invalid_input(
             "qdrant_max_points must be zero or greater",
         ));
     }
-    let deadline_ms = setting_i64(context, "qdrant_deadline_ms")?.unwrap_or(0);
+    let deadline_ms =
+        setting_i64(context, "qdrant_deadline_ms")?.unwrap_or(DEFAULT_DEADLINE_MS as i64);
     if deadline_ms < 0 {
         return Err(Error::invalid_input(
             "qdrant_deadline_ms must be zero or greater",
+        ));
+    }
+    let max_request_bytes = setting_i64(context, "qdrant_max_request_bytes")?
+        .unwrap_or(DEFAULT_MAX_REQUEST_BYTES as i64);
+    if max_request_bytes < 0 {
+        return Err(Error::invalid_input(
+            "qdrant_max_request_bytes must be zero or greater",
+        ));
+    }
+    let max_response_bytes = setting_i64(context, "qdrant_max_response_bytes")?
+        .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES as i64);
+    if max_response_bytes < 0 {
+        return Err(Error::invalid_input(
+            "qdrant_max_response_bytes must be zero or greater",
+        ));
+    }
+    let max_concurrent_calls = setting_i64(context, "qdrant_max_concurrent_calls")?
+        .unwrap_or(DEFAULT_MAX_CONCURRENT_CALLS as i64);
+    if max_concurrent_calls < 0 {
+        return Err(Error::invalid_input(
+            "qdrant_max_concurrent_calls must be zero or greater",
         ));
     }
     Ok(Endpoint {
@@ -705,6 +767,9 @@ pub fn endpoint(
         proxy: (!proxy.is_empty()).then_some(proxy),
         max_points: max_points as u64,
         deadline_ms: deadline_ms as u64,
+        max_request_bytes: max_request_bytes as u64,
+        max_response_bytes: max_response_bytes as u64,
+        max_concurrent_calls: max_concurrent_calls as u64,
     })
 }
 
@@ -780,14 +845,15 @@ mod tests {
         assert!(host_allowed(&ipv6, "::1"));
         assert!(!host_allowed(&ipv6, "[::1]:6333"));
 
-        let idn = validate_url("https://münchen.example:6334").unwrap();
+        let idn = validate_url("https://m\u{00fc}nchen.example:6334").unwrap();
         assert!(host_allowed(&idn, "xn--mnchen-3ya.example"));
-        assert!(host_allowed(&idn, "MÜNCHEN.example:6334"));
+        assert!(host_allowed(&idn, "M\u{00dc}NCHEN.example:6334"));
         assert!(!host_allowed(&idn, "*.other.example"));
 
         assert!(!host_allowed(&url, "db.example.com:notaport"));
         assert!(!host_allowed(&url, "*"));
         assert!(!host_allowed(&url, "db.example.com, bad:port"));
+        assert!(!host_allowed(&url, ","));
     }
 
     #[test]
@@ -805,6 +871,9 @@ mod tests {
         assert!(validate_allow_hosts("http://host").is_err());
         assert!(validate_allow_hosts("user@host").is_err());
         assert!(validate_allow_hosts("[::1").is_err());
+        assert!(validate_allow_hosts(",").is_err());
+        assert!(validate_allow_hosts(" , , ").is_err());
+        assert!(validate_allow_hosts(",,,").is_err());
     }
 
     #[test]
@@ -914,6 +983,9 @@ mod tests {
             proxy: None,
             max_points: 0,
             deadline_ms: 0,
+            max_request_bytes: 0,
+            max_response_bytes: 0,
+            max_concurrent_calls: 0,
         };
         let debug = format!("{endpoint:?}");
         assert!(!debug.contains("super-secret"), "{debug}");

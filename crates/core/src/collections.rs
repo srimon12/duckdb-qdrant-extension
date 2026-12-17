@@ -216,7 +216,7 @@ pub fn list_collections(endpoint: &Endpoint) -> std::result::Result<Vec<String>,
     let deadline_at = deadline(endpoint);
     check_deadline(deadline_at)?;
     let qdrant = client(endpoint)?;
-    let response = retry(deadline_at, || {
+    let response = retry(deadline_at, endpoint.max_concurrent_calls, || {
         let qdrant = qdrant.clone();
         async move { qdrant.list_collections().await }
     })
@@ -234,7 +234,7 @@ fn collection_info(bind: &InfoBind) -> std::result::Result<Vec<InfoRow>, String>
     check_deadline(deadline_at)?;
     let qdrant = client(&bind.endpoint)?;
     let name = bind.name.clone();
-    let response = retry(deadline_at, || {
+    let response = retry(deadline_at, bind.endpoint.max_concurrent_calls, || {
         let qdrant = qdrant.clone();
         let name = name.clone();
         async move { qdrant.collection_info(name).await }

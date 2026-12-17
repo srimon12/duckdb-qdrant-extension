@@ -13,8 +13,8 @@ If you want the measured demo with a real corpus, use
 | Piece | Version | Why |
 | --- | --- | --- |
 | Qdrant server | 1.20.4 | BM25 text search needs 1.20+; 1.20.4 is the current patch release |
-| DuckDB | 2.0.1 | the extension loads only in this version; the hosted build is signed |
-| DuckDB extension | hosted repository | install with SQL below; no clone or Rust build |
+| DuckDB | 2.0.1 | the extension loads only in this version; the published repository build is signed |
+| DuckDB extension | signed repository (after release) | install with SQL below; no clone or Rust build |
 
 A Qdrant collection with a dense vector named `dense` is assumed below. Named
 vectors are optional for `qdrant_batch`, but the examples use one.
@@ -69,8 +69,10 @@ returns an opaque process-local token, not the key. Use `SET qdrant_ca_cert_path
 `SET qdrant_proxy` (`http://host:port` HTTP CONNECT), and `SET qdrant_allow_hosts`
 for endpoint controls. Plaintext `http://` to a non-loopback host is rejected
 unless `SET qdrant_allow_insecure_http = true`. Writes stay disabled until
-`SET qdrant_allow_writes = true`; `qdrant_max_points` and `qdrant_deadline_ms`
-bound large paged calls.
+`SET qdrant_allow_writes = true`; that setting is a session-settable guard
+against accidental writes, not a privilege boundary. `qdrant_max_points`,
+`qdrant_deadline_ms` (default 300000 ms; 0 disables), the message byte budgets,
+and the concurrency cap bound large calls.
 
 ## Turn on BM25 for one payload field
 
@@ -149,14 +151,16 @@ FROM qdrant_hybrid_text(
   dense_using := 'dense',
   text_field := 'text',
   prefetch_limit := 100,
+  k := 1.5,
+  b := 0.5,
   "limit" := 10
 );
 ```
 
 `prefetch_limit` is the candidate pool for each leg. It must be at least
 `limit + offset`; the extension raises the floor to the requested limit when it
-pages. The text prefetch always uses Qdrant's default BM25 `k` and `b`; this
-function does not expose them.
+pages. `k` and `b` tune BM25 on the text leg with the same defaults and bounds as
+`qdrant_text` (`1.2` and `0.75`; `'NaN'` or `0` sends no value).
 
 ## 3. BM25 knobs on `qdrant_text`
 
@@ -212,7 +216,8 @@ the quoted form.
 
 - `qdrant_batch` returns one page per query. `limit` above 128 is an error.
 - `qdrant_batch` has no per-query filter. One filter applies to the batch.
-- `qdrant_hybrid_text` exposes no BM25 `k`/`b`.
+- `qdrant_scan` SQL `WHERE` filters only the rows fetched up to `limit`; use
+  `filter_sql`/`filter` for server-side filtering.
 - Fused paging sets `offset` with one prefetch pool. Results were stable in
   tests, but Qdrant does not guarantee the order of fused score ties, so a tie
   on a page boundary can repeat or skip a point.

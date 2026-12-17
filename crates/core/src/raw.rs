@@ -424,7 +424,7 @@ fn run_raw(bind: &RawBind) -> std::result::Result<Vec<QueryRow>, String> {
     }
     let built: QueryPoints = query.build();
     let qdrant = client(&scope.endpoint)?;
-    let response = retry(deadline_at, || {
+    let response = retry(deadline_at, scope.endpoint.max_concurrent_calls, || {
         let qdrant = qdrant.clone();
         let built = built.clone();
         async move { qdrant.query(built).await }

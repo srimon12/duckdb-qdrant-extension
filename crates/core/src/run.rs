@@ -22,7 +22,7 @@ pub fn run_pages(
         check_deadline(deadline_at)?;
         let size = (scope.limit - rows.len() as u64).min(PAGE_SIZE);
         let request = page(offset, size).build();
-        let response = retry(deadline_at, || {
+        let response = retry(deadline_at, scope.endpoint.max_concurrent_calls, || {
             let qdrant = qdrant.clone();
             let request = request.clone();
             async move { qdrant.query(request).await }

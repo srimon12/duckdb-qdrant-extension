@@ -1,12 +1,12 @@
 # Signing keys
 
-These are the **public** keys for the `veristamp` extension repository served at
-`https://srimon12.github.io/duckdb-qdrant-extension`. The private keys are not
-in this repository and must never be committed.
+These are the **public** keys for the `veristamp` extension repository intended
+to be served at `https://srimon12.github.io/duckdb-qdrant-extension`. The private
+keys are not in this repository and must never be committed.
 
 | File | Role | SHA-256 fingerprint (DER) |
 | --- | --- | --- |
-| `qdrant-release.pub.pem` | signs published builds | `sha256:895450d57a8701ba79c91117ed9193a5f9b427fc83c2d57293199df8d37da594` |
+| `qdrant-release.pub.pem` | signs release builds | `sha256:895450d57a8701ba79c91117ed9193a5f9b427fc83c2d57293199df8d37da594` |
 | `qdrant-reserve.pub.pem` | reserve for rotation | `sha256:672f5a4cae38524a01904c863172a544b07a2dba8ca5911f3acec8e8f381a0b5` |
 
 The release private key is stored only as the GitHub Actions secret

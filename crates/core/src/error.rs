@@ -65,10 +65,24 @@ impl From<CallError> for String {
 
 /// Classify a gRPC status. The returned text is the SQL message.
 pub fn explain(status: tonic::Status) -> CallError {
+    let message = status.message();
+    let lower = message.to_ascii_lowercase();
+    if status.code() == Code::OutOfRange && lower.contains("encoded message length too large") {
+        return CallError::new(
+            Kind::Rejected,
+            format!("qdrant request exceeds qdrant_max_request_bytes: {message}"),
+        );
+    }
+    if status.code() == Code::OutOfRange && lower.contains("decoded message length too large") {
+        return CallError::new(
+            Kind::Rejected,
+            format!("qdrant response exceeds qdrant_max_response_bytes: {message}"),
+        );
+    }
     if status.code() == Code::ResourceExhausted {
         return CallError::new(
             Kind::Busy,
-            format!("qdrant is busy, retry later: {}", status.message()),
+            format!("qdrant is busy, retry later: {message}"),
         );
     }
     classify(&status)
@@ -117,4 +131,36 @@ fn classify(status: &tonic::Status) -> CallError {
 /// Prefix an operation and collection onto an error. The key is not included.
 pub fn context(operation: &str, collection: &str, err: impl fmt::Display) -> String {
     format!("{operation} collection={collection} failed: {err}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_size_errors_name_the_budget() {
+        let error = explain(tonic::Status::out_of_range(
+            "Error, encoded message length too large: found 20 bytes, the limit is: 8 bytes",
+        ));
+        assert!(
+            error.to_string().contains("qdrant_max_request_bytes"),
+            "{error}"
+        );
+        assert_eq!(error.kind(), Kind::Rejected);
+        let error = explain(tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 99 bytes, the limit is: 32 bytes",
+        ));
+        assert!(
+            error.to_string().contains("qdrant_max_response_bytes"),
+            "{error}"
+        );
+        assert_eq!(error.kind(), Kind::Rejected);
+    }
+
+    #[test]
+    fn auth_failure_does_not_echo_key() {
+        let error = explain(tonic::Status::unauthenticated("bad api key"));
+        assert_eq!(error.kind(), Kind::Auth);
+        assert!(!error.to_string().contains("super-secret"));
+    }
 }

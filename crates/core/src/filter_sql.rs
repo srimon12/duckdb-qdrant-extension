@@ -352,10 +352,11 @@ impl Parser {
                         }
                         _ => return Err(format!("IN on {field} needs string or integer literals")),
                     }
-                    if self.take() == Some(Token::Comma) {
-                        continue;
+                    match self.take() {
+                        Some(Token::Comma) => continue,
+                        Some(Token::RParen) => break,
+                        _ => return Err(format!("IN on {field} needs ')'")),
                     }
-                    break;
                 }
                 if strings.is_empty() && ints.is_empty() {
                     return Err(format!("IN on {field} needs at least one value"));
@@ -559,6 +560,9 @@ mod tests {
         assert!(parse_filter_sql("year LIKE '202%'").is_err());
         assert!(parse_filter_sql("year IN (1, 'a')").is_err());
         assert!(parse_filter_sql("year IN ()").is_err());
+        assert!(parse_filter_sql("year IN (1, 2").is_err());
+        assert!(parse_filter_sql("year IN (1, 2,)").is_err());
+        assert!(parse_filter_sql("year IN (1 2)").is_err());
         assert!(parse_filter_sql("(year = 1").is_err());
         assert!(parse_filter_sql("year = 1 OR").is_err());
         assert!(parse_filter_sql("year BETWEEN 1 2").is_err());
@@ -610,10 +614,11 @@ mod tests {
 
     #[test]
     fn quoted_identifiers_and_escaped_unicode_strings() {
-        let filter =
-            parse_filter_sql("\"and\" = 'x' AND \"münchen\" = 'O''Brien''s café' AND \"a.b\" = 1")
-                .unwrap()
-                .unwrap();
+        let filter = parse_filter_sql(
+            "\"and\" = 'x' AND \"m\u{00fc}nchen\" = 'O''Brien''s caf\u{00e9}' AND \"a.b\" = 1",
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(filter.must.len(), 3);
         let keys: Vec<&str> = filter
             .must
@@ -623,9 +628,9 @@ mod tests {
                 other => panic!("expected field condition, got {other:?}"),
             })
             .collect();
-        assert_eq!(keys, vec!["and", "münchen", "a.b"]);
+        assert_eq!(keys, vec!["and", "m\u{00fc}nchen", "a.b"]);
         let debug = format!("{:?}", filter.must[1]);
-        assert!(debug.contains("O'Brien's café"), "{debug}");
+        assert!(debug.contains("O'Brien's caf\u{00e9}"), "{debug}");
 
         let filter = parse_filter_sql("author.name = 'Ann' AND year = 2024")
             .unwrap()
@@ -643,6 +648,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(filter.must.len(), 2);
+    }
+
+    #[test]
+    fn in_requires_closing_parenthesis() {
+        let filter = parse_filter_sql("tag IN ('a', 'b')").unwrap().unwrap();
+        assert_eq!(filter.must.len(), 1);
+        let error = parse_filter_sql("tag IN ('a', 'b'").unwrap_err();
+        assert!(error.contains("needs ')'"), "{error}");
     }
 
     #[test]

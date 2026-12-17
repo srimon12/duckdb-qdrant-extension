@@ -1103,6 +1103,7 @@ version = "0.1.0"
 dependencies = [
  "duckdb-neo",
  "hyper-util",
+ "prost",
  "qdrant-client",
  "rustls",
  "serde_json",

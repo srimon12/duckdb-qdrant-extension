@@ -56,6 +56,13 @@ if command -v cygpath >/dev/null 2>&1; then
 else
 	home_prefix=$(cd "$work/home" && pwd)
 fi
+bad_ca="$work/bad-ca.pem"
+printf 'not a certificate\n' >"$bad_ca"
+if command -v cygpath >/dev/null 2>&1; then
+	bad_ca_sql=$(cygpath -m "$bad_ca")
+else
+	bad_ca_sql=$bad_ca
+fi
 
 pass() {
 	printf 'ok: %s\n' "$1"
@@ -149,6 +156,14 @@ pass "a later session loads by repository name without the opt-in"
 # without a running Qdrant server.
 out=$(run_sql -cmd "
 LOAD qdrant FROM $repo_name;
+SELECT current_setting('qdrant_max_points') || ':' || current_setting('qdrant_deadline_ms') || ':' || current_setting('qdrant_max_request_bytes') || ':' || current_setting('qdrant_max_response_bytes') || ':' || current_setting('qdrant_max_concurrent_calls');
+" 2>&1)
+printf '%s\n' "$out" | grep -qx '100000:300000:8388608:67108864:8' ||
+	fail "unexpected default budgets: $out"
+pass "budget settings have the documented defaults"
+
+out=$(run_sql -cmd "
+LOAD qdrant FROM $repo_name;
 SET qdrant_api_key = 'test-secret-value';
 SELECT current_setting('qdrant_api_key');
 SET qdrant_api_key = current_setting('qdrant_api_key');
@@ -163,7 +178,12 @@ pass "qdrant_api_key is redacted and a token round-trip is stable"
 
 for bad_sql in \
 	"SET qdrant_allow_hosts = 'host:notaport';" \
+	"SET qdrant_allow_hosts = ',';" \
 	"SET qdrant_max_points = -1;" \
+	"SET qdrant_deadline_ms = -1;" \
+	"SET qdrant_max_request_bytes = -1;" \
+	"SET qdrant_max_response_bytes = -1;" \
+	"SET qdrant_max_concurrent_calls = -1;" \
 	"SET qdrant_timeout_secs = 0;" \
 	"SET qdrant_proxy = 'http://user:pass@127.0.0.1:8080';" \
 	"SET qdrant_url = 'http://user:pass@127.0.0.1:6334';"
@@ -182,7 +202,39 @@ SELECT * FROM qdrant_upsert(collection := 'x', ids := ['1'], vectors := [[1.0, 2
 fi
 printf '%s' "$out" | grep -q 'writes are disabled' ||
 	fail "write gate error was not clear: $out"
-pass "writes are refused by default"
+if out=$(run_sql -cmd "
+LOAD qdrant FROM $repo_name;
+SET qdrant_allow_writes = true;
+SET qdrant_max_points = 1;
+SELECT * FROM qdrant_upsert(collection := 'x', ids := ['1', '2'], vectors := [[1.0, 2.0], [3.0, 4.0]]::DOUBLE[][]);
+" 2>&1); then
+	fail "qdrant_upsert batch above qdrant_max_points succeeded"
+fi
+printf '%s' "$out" | grep -q 'qdrant_max_points' ||
+	fail "upsert budget error was not clear: $out"
+pass "writes are refused by default and upsert respects qdrant_max_points"
+
+if out=$(run_sql -cmd "
+LOAD qdrant FROM $repo_name;
+SET qdrant_url = 'https://127.0.0.1:6334';
+SET qdrant_ca_cert_path = '$bad_ca_sql';
+SELECT * FROM qdrant_collections();
+" 2>&1); then
+	fail "invalid qdrant_ca_cert_path was accepted"
+fi
+printf '%s' "$out" | grep -q 'PEM CERTIFICATE' ||
+	fail "CA validation error was not clear: $out"
+if out=$(run_sql -cmd "
+LOAD qdrant FROM $repo_name;
+SET qdrant_url = 'http://127.0.0.1:29999';
+SET qdrant_deadline_ms = 1;
+SELECT * FROM qdrant_collections();
+" 2>&1); then
+	fail "qdrant_deadline_ms was not enforced on an unreachable endpoint"
+fi
+printf '%s' "$out" | grep -q 'qdrant_deadline_ms' ||
+	fail "deadline error was not clear: $out"
+pass "invalid CA bundles and expired deadlines fail cleanly"
 
 if out=$(run_sql -cmd "
 LOAD qdrant FROM $repo_name;

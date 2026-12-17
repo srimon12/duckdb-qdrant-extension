@@ -9,9 +9,11 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant};
+
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use qdrant_client::qdrant::collections_client::CollectionsClient;
 use qdrant_client::qdrant::points_client::PointsClient;
@@ -42,6 +44,9 @@ pub struct Endpoint {
     pub proxy: Option<String>,
     pub max_points: u64,
     pub deadline_ms: u64,
+    pub max_request_bytes: u64,
+    pub max_response_bytes: u64,
+    pub max_concurrent_calls: u64,
 }
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -65,6 +70,8 @@ where
 pub struct Client {
     channel: Channel,
     api_key: Option<String>,
+    max_request_bytes: usize,
+    max_response_bytes: usize,
 }
 
 impl Client {
@@ -76,15 +83,22 @@ impl Client {
 
     fn points(&self) -> PointsClient<InterceptedService<Channel, Auth>> {
         PointsClient::new(InterceptedService::new(self.channel.clone(), self.auth()))
-            .max_decoding_message_size(usize::MAX)
+            .max_decoding_message_size(self.max_response_bytes)
+            .max_encoding_message_size(self.max_request_bytes)
     }
 
     fn collections(&self) -> CollectionsClient<InterceptedService<Channel, Auth>> {
         CollectionsClient::new(InterceptedService::new(self.channel.clone(), self.auth()))
-            .max_decoding_message_size(usize::MAX)
+            .max_decoding_message_size(self.max_response_bytes)
+            .max_encoding_message_size(self.max_request_bytes)
+    }
+
+    fn check_request<M: prost::Message>(&self, request: &M) -> Result<(), Status> {
+        check_request_size(request, self.max_request_bytes)
     }
 
     pub async fn query(&self, request: QueryPoints) -> Result<QueryResponse, Status> {
+        self.check_request(&request)?;
         self.points()
             .query(request)
             .await
@@ -95,6 +109,7 @@ impl Client {
         &self,
         request: QueryBatchPoints,
     ) -> Result<QueryBatchResponse, Status> {
+        self.check_request(&request)?;
         self.points()
             .query_batch(request)
             .await
@@ -102,6 +117,7 @@ impl Client {
     }
 
     pub async fn scroll(&self, request: ScrollPoints) -> Result<ScrollResponse, Status> {
+        self.check_request(&request)?;
         self.points()
             .scroll(request)
             .await
@@ -112,6 +128,7 @@ impl Client {
         &self,
         request: UpsertPoints,
     ) -> Result<PointsOperationResponse, Status> {
+        self.check_request(&request)?;
         self.points()
             .upsert(request)
             .await
@@ -119,17 +136,21 @@ impl Client {
     }
 
     pub async fn list_collections(&self) -> Result<ListCollectionsResponse, Status> {
+        let request = ListCollectionsRequest {};
+        self.check_request(&request)?;
         self.collections()
-            .list(ListCollectionsRequest {})
+            .list(request)
             .await
             .map(|response| response.into_inner())
     }
 
     pub async fn collection_info(&self, name: String) -> Result<GetCollectionInfoResponse, Status> {
+        let request = GetCollectionInfoRequest {
+            collection_name: name,
+        };
+        self.check_request(&request)?;
         self.collections()
-            .get(GetCollectionInfoRequest {
-                collection_name: name,
-            })
+            .get(request)
             .await
             .map(|response| response.into_inner())
     }
@@ -182,7 +203,33 @@ impl fmt::Debug for Endpoint {
             .field("proxy", &self.proxy)
             .field("max_points", &self.max_points)
             .field("deadline_ms", &self.deadline_ms)
+            .field("max_request_bytes", &self.max_request_bytes)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_concurrent_calls", &self.max_concurrent_calls)
             .finish()
+    }
+}
+
+/// Reject an encoded request above the configured byte budget before it reaches
+/// the transport, so a failed encode does not surface as an opaque h2 error.
+fn check_request_size<M: prost::Message>(request: &M, limit: usize) -> Result<(), Status> {
+    if limit != 0 && limit != usize::MAX {
+        let size = request.encoded_len();
+        if size > limit {
+            return Err(Status::out_of_range(format!(
+                "Error, encoded message length too large: found {size} bytes, the limit is: {limit} bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Turn a configured byte budget into a tonic message limit. 0 disables the cap.
+pub(crate) fn message_limit(value: u64) -> usize {
+    if value == 0 {
+        usize::MAX
+    } else {
+        usize::try_from(value).unwrap_or(usize::MAX)
     }
 }
 
@@ -220,6 +267,8 @@ fn build_client(endpoint: &Endpoint) -> Result<Client, CallError> {
     Ok(Client {
         channel,
         api_key: endpoint.api_key.clone(),
+        max_request_bytes: message_limit(endpoint.max_request_bytes),
+        max_response_bytes: message_limit(endpoint.max_response_bytes),
     })
 }
 
@@ -337,9 +386,59 @@ pub fn check_deadline(deadline: Option<Instant>) -> Result<(), String> {
     Ok(())
 }
 
+static CONCURRENCY: OnceLock<Mutex<HashMap<u64, Arc<Semaphore>>>> = OnceLock::new();
+
+fn semaphore_for(limit: u64) -> Arc<Semaphore> {
+    let mut map = CONCURRENCY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.entry(limit)
+        .or_insert_with(|| {
+            let permits = usize::try_from(limit)
+                .unwrap_or(Semaphore::MAX_PERMITS)
+                .min(Semaphore::MAX_PERMITS);
+            Arc::new(Semaphore::new(permits))
+        })
+        .clone()
+}
+
+async fn acquire_slot(
+    limit: u64,
+    deadline_at: Option<Instant>,
+) -> Result<Option<OwnedSemaphorePermit>, CallError> {
+    if limit == 0 {
+        return Ok(None);
+    }
+    let semaphore = semaphore_for(limit);
+    let acquire = semaphore.acquire_owned();
+    match deadline_at {
+        Some(at) => {
+            let now = Instant::now();
+            if now >= at {
+                return Err(CallError::other("qdrant call exceeded qdrant_deadline_ms"));
+            }
+            match tokio::time::timeout(at - now, acquire).await {
+                Ok(Ok(permit)) => Ok(Some(permit)),
+                Ok(Err(_)) => Err(CallError::other("qdrant concurrency limiter closed")),
+                Err(_) => Err(CallError::other("qdrant call exceeded qdrant_deadline_ms")),
+            }
+        }
+        None => acquire
+            .await
+            .map(Some)
+            .map_err(|_| CallError::other("qdrant concurrency limiter closed")),
+    }
+}
+
 /// Run a Qdrant call up to three times when the failure is a transient gRPC status.
-/// When a deadline is set, it bounds the whole retry loop and each in-flight RPC.
-pub fn retry<T, F, Fut>(deadline_at: Option<Instant>, mut operation: F) -> Result<T, CallError>
+/// When a deadline is set, it bounds the whole retry loop, slot wait, and each in-flight RPC.
+/// A nonzero concurrency limit caps in-flight RPCs process-wide for that limit value.
+pub fn retry<T, F, Fut>(
+    deadline_at: Option<Instant>,
+    max_concurrent_calls: u64,
+    mut operation: F,
+) -> Result<T, CallError>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, Status>>,
@@ -348,6 +447,7 @@ where
         let mut delay = Duration::from_millis(50);
         let mut attempt = 0;
         loop {
+            let _permit = acquire_slot(max_concurrent_calls, deadline_at).await?;
             let remaining = match deadline_at {
                 Some(at) => {
                     let now = Instant::now();
@@ -367,6 +467,7 @@ where
                 },
                 None => operation().await,
             };
+            drop(_permit);
             match outcome {
                 Ok(value) => return Ok(value),
                 Err(status) if is_transient(&status) && attempt < 2 => {
@@ -388,14 +489,58 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn test_endpoint() -> Endpoint {
+        Endpoint {
+            url: "http://localhost:6334".to_string(),
+            api_key: None,
+            timeout_secs: 30,
+            ca_cert_path: None,
+            proxy: None,
+            max_points: 0,
+            deadline_ms: 0,
+            max_request_bytes: 0,
+            max_response_bytes: 0,
+            max_concurrent_calls: 0,
+        }
+    }
+
+    #[test]
+    fn message_limit_zero_disables_cap() {
+        assert_eq!(message_limit(0), usize::MAX);
+        assert_eq!(message_limit(1024), 1024);
+    }
+
+    #[test]
+    fn request_size_budget_reports_clear_error() {
+        let request = qdrant_client::qdrant::QueryPointsBuilder::new("articles")
+            .query(vec![1.0_f32, 2.0])
+            .build();
+        let error =
+            check_request_size(&request, 8).expect_err("oversized request must be rejected");
+        assert_eq!(error.code(), tonic::Code::OutOfRange);
+        assert!(error.message().contains("encoded message length too large"));
+        let error = crate::error::explain(error);
+        assert!(error.to_string().contains("qdrant_max_request_bytes"));
+        assert!(check_request_size(&request, 0).is_ok());
+        assert!(check_request_size(&request, usize::MAX).is_ok());
+    }
 
     #[test]
     fn retry_enforces_overall_deadline() {
         let started = Instant::now();
-        let result = retry(Some(Instant::now() + Duration::from_millis(40)), || async {
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            Err::<(), Status>(Status::unavailable("slow"))
-        });
+        let result = retry(
+            Some(Instant::now() + Duration::from_millis(40)),
+            0,
+            || async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                Err::<(), Status>(Status::unavailable("slow"))
+            },
+        );
         let error = result.expect_err("deadline must fail the call");
         assert!(error.to_string().contains("qdrant_deadline_ms"), "{error}");
         assert!(
@@ -408,7 +553,7 @@ mod tests {
     #[test]
     fn retry_does_not_start_after_expired_deadline() {
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let result = retry(Some(Instant::now() - Duration::from_millis(1)), || {
+        let result = retry(Some(Instant::now() - Duration::from_millis(1)), 0, || {
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async { Ok::<(), Status>(()) }
         });
@@ -419,7 +564,7 @@ mod tests {
     #[test]
     fn retry_retries_transient_status_then_succeeds() {
         let calls = std::sync::atomic::AtomicUsize::new(0);
-        let result = retry(None, || {
+        let result = retry(None, 0, || {
             let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async move {
                 if call == 0 {
@@ -434,19 +579,108 @@ mod tests {
     }
 
     #[test]
+    fn concurrency_limiter_caps_in_flight_calls() {
+        block_on(async {
+            let permit = acquire_slot(1, None).await.unwrap();
+            assert!(permit.is_some());
+            let waiter = tokio::spawn(async move { acquire_slot(1, None).await });
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(
+                !waiter.is_finished(),
+                "second call must wait while the only slot is held"
+            );
+            drop(permit);
+            let acquired = tokio::time::timeout(Duration::from_secs(1), waiter)
+                .await
+                .expect("waiting call should get the slot")
+                .expect("waiter task panicked")
+                .unwrap();
+            assert!(acquired.is_some());
+        });
+    }
+
+    #[test]
+    fn concurrency_slot_wait_respects_deadline() {
+        block_on(async {
+            let mut held = Vec::new();
+            for _ in 0..7 {
+                held.push(acquire_slot(7, None).await.unwrap());
+            }
+            let result = acquire_slot(7, Some(Instant::now() + Duration::from_millis(30))).await;
+            let error = match result {
+                Err(error) => error,
+                Ok(_) => panic!("slot wait must time out at the deadline"),
+            };
+            assert!(error.to_string().contains("qdrant_deadline_ms"), "{error}");
+        });
+    }
+
+    #[test]
     fn budget_rejects_limit_above_max_points() {
-        let mut endpoint = Endpoint {
-            url: "http://localhost:6334".to_string(),
-            api_key: None,
-            timeout_secs: 30,
-            ca_cert_path: None,
-            proxy: None,
-            max_points: 100,
-            deadline_ms: 0,
-        };
+        let mut endpoint = test_endpoint();
+        endpoint.max_points = 100;
         assert!(enforce_budget(&endpoint, 100).is_ok());
         assert!(enforce_budget(&endpoint, 101).is_err());
         endpoint.max_points = 0;
         assert!(enforce_budget(&endpoint, u64::MAX).is_ok());
+    }
+
+    fn spawn_proxy(
+        response: &'static str,
+    ) -> (u16, mpsc::Receiver<String>, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (sender, receiver) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut byte) {
+                    Ok(1) => request.push(byte[0]),
+                    _ => break,
+                }
+            }
+            let _ = sender.send(String::from_utf8_lossy(&request).to_string());
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(20));
+        });
+        (port, receiver, handle)
+    }
+
+    #[test]
+    fn proxy_connector_sends_connect_and_accepts_200() {
+        let (port, receiver, handle) = spawn_proxy("HTTP/1.1 200 Connection established\r\n\r\n");
+        let mut connector = ProxyConnector {
+            proxy: format!("127.0.0.1:{port}"),
+        };
+        let uri: Uri = "http://127.0.0.1:6334".parse().unwrap();
+        let result = block_on(connector.call(uri));
+        assert!(result.is_ok(), "proxy connect failed: {:?}", result.err());
+        let request = receiver.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            request.starts_with("CONNECT 127.0.0.1:6334 HTTP/1.1\r\n"),
+            "{request}"
+        );
+        assert!(request.contains("Host: 127.0.0.1:6334"), "{request}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn proxy_connector_rejects_non_200_connect() {
+        let (port, receiver, handle) = spawn_proxy("HTTP/1.1 403 Forbidden\r\n\r\n");
+        let mut connector = ProxyConnector {
+            proxy: format!("127.0.0.1:{port}"),
+        };
+        let uri: Uri = "http://127.0.0.1:6334".parse().unwrap();
+        let result = block_on(connector.call(uri));
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("403 CONNECT must fail"),
+        };
+        assert!(error.to_string().contains("CONNECT failed"), "{error}");
+        assert!(receiver.recv_timeout(Duration::from_secs(2)).is_ok());
+        handle.join().unwrap();
     }
 }

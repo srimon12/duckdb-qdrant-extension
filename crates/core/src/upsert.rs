@@ -107,6 +107,7 @@ impl TableFunctionCallbacks for UpsertTable {
                 other => other,
             },
         )?;
+        crate::client::enforce_budget(&endpoint, ids.len() as u64).map_err(invalid)?;
         Ok(UpsertBind {
             collection,
             ids,
@@ -167,6 +168,7 @@ impl TableFunctionCallbacks for UpsertTable {
 }
 
 pub fn upsert_batch(bind: &UpsertBind) -> std::result::Result<String, String> {
+    crate::client::enforce_budget(&bind.endpoint, bind.ids.len() as u64)?;
     let points = bind
         .ids
         .iter()
@@ -180,7 +182,7 @@ pub fn upsert_batch(bind: &UpsertBind) -> std::result::Result<String, String> {
     let request = UpsertPointsBuilder::new(bind.collection.clone(), points)
         .wait(true)
         .build();
-    let response = retry(deadline_at, || {
+    let response = retry(deadline_at, bind.endpoint.max_concurrent_calls, || {
         let qdrant = qdrant.clone();
         let request = request.clone();
         async move { qdrant.upsert_points(request).await }
@@ -345,4 +347,43 @@ pub fn register(extension: &Extension) -> Result<()> {
         UpsertScalar,
     )
     .register(extension)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(max_points: u64) -> Endpoint {
+        Endpoint {
+            url: "http://localhost:6334".to_string(),
+            api_key: None,
+            timeout_secs: 30,
+            ca_cert_path: None,
+            proxy: None,
+            max_points,
+            deadline_ms: 0,
+            max_request_bytes: 0,
+            max_response_bytes: 0,
+            max_concurrent_calls: 0,
+        }
+    }
+
+    fn bind(max_points: u64) -> UpsertBind {
+        UpsertBind {
+            collection: "articles".to_string(),
+            ids: vec!["1".to_string(), "2".to_string()],
+            vectors: vec![vec![0.1, 0.2], vec![0.3, 0.4]],
+            payloads: vec!["{}".to_string(), "{}".to_string()],
+            using: None,
+            endpoint: endpoint(max_points),
+        }
+    }
+
+    #[test]
+    fn upsert_respects_max_points_budget() {
+        let error = upsert_batch(&bind(1)).expect_err("batch above max_points must fail");
+        assert!(error.contains("qdrant_max_points"), "{error}");
+        assert!(crate::client::enforce_budget(&endpoint(1), 1).is_ok());
+        assert!(crate::client::enforce_budget(&endpoint(0), 2).is_ok());
+    }
 }

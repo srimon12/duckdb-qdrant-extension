@@ -52,6 +52,11 @@ Writes are gated off by default. Enable them for the session first:
 SET qdrant_allow_writes = true;
 ```
 
+This setting is a guard against accidental writes, not a privilege boundary: any
+SQL user who can run `SET` can enable it. Use Qdrant API keys/ACLs or restricted
+database access for real write control. `qdrant_max_points` also bounds the
+number of points in one `qdrant_upsert` batch.
+
 The batch form sends one RPC:
 
 ```sql

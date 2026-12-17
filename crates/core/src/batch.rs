@@ -163,7 +163,7 @@ pub fn run_batch(request: &BatchRequest) -> std::result::Result<Vec<BatchRow>, S
         batch_queries(scope, &request.queries),
     )
     .build();
-    let response = retry(deadline_at, || {
+    let response = retry(deadline_at, scope.endpoint.max_concurrent_calls, || {
         let qdrant = qdrant.clone();
         let batch = batch.clone();
         async move { qdrant.query_batch(batch).await }
