@@ -5,7 +5,6 @@
 
 use std::fmt;
 
-use qdrant_client::QdrantError;
 use tonic::Code;
 
 /// A failure a SQL caller can read. The kind is kept for the display and logging
@@ -17,7 +16,7 @@ pub struct CallError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
+pub enum Kind {
     Connect,
     NotFound,
     Dimension,
@@ -43,20 +42,16 @@ impl CallError {
             message: message.into(),
         }
     }
+
+    /// Stable category for callers that branch on failure class.
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
 }
 
 impl fmt::Display for CallError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.kind {
-            Kind::Connect
-            | Kind::NotFound
-            | Kind::Dimension
-            | Kind::Rejected
-            | Kind::Auth
-            | Kind::Busy
-            | Kind::Invalid
-            | Kind::Other => formatter.write_str(&self.message),
-        }
+        formatter.write_str(&self.message)
     }
 }
 
@@ -68,41 +63,41 @@ impl From<CallError> for String {
     }
 }
 
-/// Classify a client error. The returned text is the SQL message.
-pub fn explain(err: QdrantError) -> CallError {
-    match err {
-        QdrantError::ResponseError { status } => classify(&status),
-        QdrantError::ResourceExhaustedError {
-            status,
-            retry_after_seconds,
-        } => CallError::new(
-            Kind::Busy,
-            format!(
-                "qdrant is busy, retry after {retry_after_seconds}s: {}",
-                status.message()
-            ),
-        ),
-        QdrantError::InvalidUri(err) => {
-            CallError::new(Kind::Invalid, format!("invalid qdrant url: {err}"))
-        }
-        QdrantError::ConversionError(message) => CallError::new(
-            Kind::Invalid,
-            format!("qdrant conversion failed: {message}"),
-        ),
-        other => CallError::other(other.to_string()),
+/// Classify a gRPC status. The returned text is the SQL message.
+pub fn explain(status: tonic::Status) -> CallError {
+    let message = status.message();
+    let lower = message.to_ascii_lowercase();
+    if status.code() == Code::OutOfRange && lower.contains("encoded message length too large") {
+        return CallError::new(
+            Kind::Rejected,
+            format!("qdrant request exceeds qdrant_max_request_bytes: {message}"),
+        );
     }
+    if status.code() == Code::OutOfRange && lower.contains("decoded message length too large") {
+        return CallError::new(
+            Kind::Rejected,
+            format!("qdrant response exceeds qdrant_max_response_bytes: {message}"),
+        );
+    }
+    if status.code() == Code::ResourceExhausted {
+        return CallError::new(
+            Kind::Busy,
+            format!("qdrant is busy, retry later: {message}"),
+        );
+    }
+    classify(&status)
 }
 
 /// True when another attempt may succeed.
-pub fn is_transient(err: &QdrantError) -> bool {
-    match err {
-        QdrantError::ResourceExhaustedError { .. } => true,
-        QdrantError::ResponseError { status } => matches!(
-            status.code(),
-            Code::Unavailable | Code::DeadlineExceeded | Code::Aborted | Code::Internal
-        ),
-        _ => false,
-    }
+pub fn is_transient(status: &tonic::Status) -> bool {
+    matches!(
+        status.code(),
+        Code::ResourceExhausted
+            | Code::Unavailable
+            | Code::DeadlineExceeded
+            | Code::Aborted
+            | Code::Internal
+    )
 }
 
 fn classify(status: &tonic::Status) -> CallError {
@@ -136,4 +131,36 @@ fn classify(status: &tonic::Status) -> CallError {
 /// Prefix an operation and collection onto an error. The key is not included.
 pub fn context(operation: &str, collection: &str, err: impl fmt::Display) -> String {
     format!("{operation} collection={collection} failed: {err}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_size_errors_name_the_budget() {
+        let error = explain(tonic::Status::out_of_range(
+            "Error, encoded message length too large: found 20 bytes, the limit is: 8 bytes",
+        ));
+        assert!(
+            error.to_string().contains("qdrant_max_request_bytes"),
+            "{error}"
+        );
+        assert_eq!(error.kind(), Kind::Rejected);
+        let error = explain(tonic::Status::out_of_range(
+            "Error, decoded message length too large: found 99 bytes, the limit is: 32 bytes",
+        ));
+        assert!(
+            error.to_string().contains("qdrant_max_response_bytes"),
+            "{error}"
+        );
+        assert_eq!(error.kind(), Kind::Rejected);
+    }
+
+    #[test]
+    fn auth_failure_does_not_echo_key() {
+        let error = explain(tonic::Status::unauthenticated("bad api key"));
+        assert_eq!(error.kind(), Kind::Auth);
+        assert!(!error.to_string().contains("super-secret"));
+    }
 }

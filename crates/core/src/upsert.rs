@@ -4,9 +4,9 @@ use std::sync::Mutex;
 
 use duckdb_neo::{
     DuckDBType, FromValue, Result,
-    bind_arguments::BindArgument,
+    bind_arguments::BindArguments,
     connection::Context,
-    data_chunk::DataChunkRef,
+    data_chunk::DataChunk,
     data_chunk::VectorCollection,
     error::Error,
     extension::Extension,
@@ -24,10 +24,10 @@ use qdrant_client::qdrant::{PointStruct, UpdateStatus, UpsertPointsBuilder};
 use crate::CATEGORY;
 use crate::args::{failure, invalid, optional_string, required_string, string_list};
 use crate::client::Endpoint;
-use crate::client::{client, retry};
+use crate::client::{check_deadline, client, deadline, retry};
 use crate::emit::Fetched;
 use crate::error::context;
-use crate::settings::endpoint;
+use crate::settings::{endpoint, require_writes};
 use crate::types::{dense_vector, point_id_text};
 
 #[derive(Clone)]
@@ -56,29 +56,20 @@ impl TableFunctionCallbacks for UpsertTable {
 
     fn init_global_state(
         &self,
-        _bind_data: &Self::BindData,
         _context: &Context,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<(Option<Self::GlobalState>, Option<usize>)> {
-        Ok((Some(Mutex::new(Fetched::new())), Some(1)))
-    }
-
-    fn init_local_state(
-        &self,
         _bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _context: &Context,
         _column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::LocalState>> {
-        Ok(None)
+    ) -> Result<Option<Self::GlobalState>> {
+        Ok(Some(Mutex::new(Fetched::new())))
     }
 
     fn bind(
         &self,
         context: &Context,
-        arguments: Vec<BindArgument>,
+        arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
+        require_writes(context)?;
         bind_handle.add_result_column("id", &String::logical_type(context)?)?;
         bind_handle.add_result_column("status", &String::logical_type(context)?)?;
         let collection = required_string(&arguments, 0, "collection")?;
@@ -116,6 +107,7 @@ impl TableFunctionCallbacks for UpsertTable {
                 other => other,
             },
         )?;
+        crate::client::enforce_budget(&endpoint, ids.len() as u64).map_err(invalid)?;
         Ok(UpsertBind {
             collection,
             ids,
@@ -128,11 +120,11 @@ impl TableFunctionCallbacks for UpsertTable {
 
     fn exec(
         &self,
-        bind_data: &Self::BindData,
-        global_state: Option<&Self::GlobalState>,
-        _local_state: Option<&mut Self::LocalState>,
         _context: &Context,
-        mut output: DataChunkRef<'_>,
+        bind_data: &Self::BindData,
+        _local_state: Option<&mut Self::LocalState>,
+        global_state: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
         let state =
@@ -159,7 +151,7 @@ impl TableFunctionCallbacks for UpsertTable {
             id.set_size(count)?;
             let mut writer = id.writer()?;
             for index in 0..count {
-                writer.set(index, Some(&scan.rows[start + index].id))?;
+                writer.set(index, &scan.rows[start + index].id)?;
             }
         }
         {
@@ -167,7 +159,7 @@ impl TableFunctionCallbacks for UpsertTable {
             status.set_size(count)?;
             let mut writer = status.writer()?;
             for index in 0..count {
-                writer.set(index, Some(&scan.rows[start + index].status))?;
+                writer.set(index, &scan.rows[start + index].status)?;
             }
         }
         scan.next = end;
@@ -176,6 +168,7 @@ impl TableFunctionCallbacks for UpsertTable {
 }
 
 pub fn upsert_batch(bind: &UpsertBind) -> std::result::Result<String, String> {
+    crate::client::enforce_budget(&bind.endpoint, bind.ids.len() as u64)?;
     let points = bind
         .ids
         .iter()
@@ -183,16 +176,19 @@ pub fn upsert_batch(bind: &UpsertBind) -> std::result::Result<String, String> {
         .zip(bind.payloads.iter())
         .map(|((id, vector), payload)| point(id, vector, payload, bind.using.as_deref()))
         .collect::<std::result::Result<Vec<_>, String>>()?;
+    let deadline_at = deadline(&bind.endpoint);
+    check_deadline(deadline_at)?;
     let qdrant = client(&bind.endpoint)?;
     let request = UpsertPointsBuilder::new(bind.collection.clone(), points)
         .wait(true)
         .build();
-    let response = retry(|| {
+    let response = retry(deadline_at, bind.endpoint.max_concurrent_calls, || {
         let qdrant = qdrant.clone();
         let request = request.clone();
         async move { qdrant.upsert_points(request).await }
     })
     .map_err(|err| context("qdrant_upsert", &bind.collection, err))?;
+    check_deadline(deadline_at)?;
     Ok(response
         .result
         .and_then(|result| UpdateStatus::try_from(result.status).ok())
@@ -220,14 +216,14 @@ fn point(
     Ok(PointStruct::new(id, vectors, payload))
 }
 
-fn vector_matrix(arguments: &[BindArgument], index: usize) -> Result<Vec<Vec<f32>>> {
-    let arg = arguments
-        .get(index)
-        .ok_or_else(|| Error::invalid_input("missing argument vectors"))?;
-    let Some(value) = &arg.value else {
-        return Err(Error::invalid_input("vectors is NULL"));
+fn vector_matrix(arguments: &BindArguments<'_>, index: usize) -> Result<Vec<Vec<f32>>> {
+    if index >= arguments.len()? {
+        return Err(Error::invalid_input("missing argument vectors"));
+    }
+    let Some(value) = arguments.arg(index)?.value()? else {
+        return Err(Error::invalid_input("vectors is NULL or not constant"));
     };
-    let rows = <List<List<f64>>>::from_value(value)?.unwrap_or_default().0;
+    let rows = <List<List<f64>>>::from_value(&value)?.unwrap_or_default().0;
     let mut vectors = Vec::with_capacity(rows.len());
     for (offset, row) in rows.into_iter().enumerate() {
         let row = row.ok_or_else(|| {
@@ -244,12 +240,13 @@ impl ScalarCallbacks for UpsertScalar {
 
     fn exec(
         &self,
+        context: &Context,
         _bind_data: Option<&Self::BindData>,
         _init_data: Option<&mut Self::InitData>,
-        context: &Context,
         input: &mut VectorCollection,
         output: duckdb_neo::vector::Vector<'_, duckdb_neo::vector::Unknown>,
     ) -> Result<()> {
+        require_writes(context)?;
         let rows = input.row_count()?;
         let mut output = output.cast::<String>()?;
         output.set_size(rows)?;
@@ -261,7 +258,6 @@ impl ScalarCallbacks for UpsertScalar {
         let names = input.get_vector_at::<String>(4)?;
         let collection_reader = collections.reader()?;
         let id_reader = ids.reader()?;
-        let vector_reader = vectors.reader()?;
         let payload_reader = payloads.reader()?;
         let name_reader = names.reader()?;
         let endpoint = endpoint(context, "", "", None)?;
@@ -274,14 +270,10 @@ impl ScalarCallbacks for UpsertScalar {
                 .get(index)?
                 .ok_or_else(|| Error::invalid_input("id is NULL"))?
                 .to_string();
-            let vector = vector_reader
-                .get(index)?
+            let vector = vectors
+                .get_value_slow(index)?
+                .get::<List<f64>>()?
                 .ok_or_else(|| Error::invalid_input("vector is NULL"))?;
-            let mut values = Vec::with_capacity(vector.len());
-            for item in vector.iter() {
-                let number = item.ok_or_else(|| Error::invalid_input("vector contains NULL"))?;
-                values.push(*number);
-            }
             let payload = payload_reader
                 .get(index)?
                 .map(|text| text.to_string())
@@ -290,7 +282,7 @@ impl ScalarCallbacks for UpsertScalar {
                 .get(index)?
                 .map(|text| text.to_string())
                 .filter(|text| !text.is_empty());
-            let vector = dense_vector(values.into_iter().map(Some).collect()).map_err(invalid)?;
+            let vector = dense_vector(vector.0).map_err(invalid)?;
             let status = upsert_batch(&UpsertBind {
                 collection,
                 ids: vec![id],
@@ -300,7 +292,7 @@ impl ScalarCallbacks for UpsertScalar {
                 endpoint: endpoint.clone(),
             })
             .map_err(failure)?;
-            writer.set(index, Some(&status))?;
+            writer.set(index, &status)?;
         }
         Ok(())
     }
@@ -355,4 +347,43 @@ pub fn register(extension: &Extension) -> Result<()> {
         UpsertScalar,
     )
     .register(extension)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn endpoint(max_points: u64) -> Endpoint {
+        Endpoint {
+            url: "http://localhost:6334".to_string(),
+            api_key: None,
+            timeout_secs: 30,
+            ca_cert_path: None,
+            proxy: None,
+            max_points,
+            deadline_ms: 0,
+            max_request_bytes: 0,
+            max_response_bytes: 0,
+            max_concurrent_calls: 0,
+        }
+    }
+
+    fn bind(max_points: u64) -> UpsertBind {
+        UpsertBind {
+            collection: "articles".to_string(),
+            ids: vec!["1".to_string(), "2".to_string()],
+            vectors: vec![vec![0.1, 0.2], vec![0.3, 0.4]],
+            payloads: vec!["{}".to_string(), "{}".to_string()],
+            using: None,
+            endpoint: endpoint(max_points),
+        }
+    }
+
+    #[test]
+    fn upsert_respects_max_points_budget() {
+        let error = upsert_batch(&bind(1)).expect_err("batch above max_points must fail");
+        assert!(error.contains("qdrant_max_points"), "{error}");
+        assert!(crate::client::enforce_budget(&endpoint(1), 1).is_ok());
+        assert!(crate::client::enforce_budget(&endpoint(0), 2).is_ok());
+    }
 }

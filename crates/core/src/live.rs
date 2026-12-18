@@ -15,11 +15,13 @@ use crate::batch::run_batch;
 use crate::client::{Endpoint, block_on};
 use crate::collections::list_collections;
 use crate::discover::run_discover;
+use crate::filter_sql::parse_filter_sql;
 use crate::hybrid::{run_hybrid, run_hybrid_text};
 use crate::query::run_nearest;
 use crate::recommend::run_recommend;
 use crate::scroll::{ScrollRequest, run_scroll};
 use crate::text::run_text;
+use crate::typed::{TypedScanBind, parse_fields, run_typed};
 use crate::types::{
     BatchMode, BatchRequest, DiscoverRequest, HybridRequest, HybridTextRequest, QueryRequest,
     RecommendRequest, Scope, SparseVector, TextRequest, batch_limit, parse_batch_queries,
@@ -36,6 +38,13 @@ fn endpoint() -> Option<Endpoint> {
         url,
         api_key: std::env::var("QDRANT_TEST_API_KEY").ok(),
         timeout_secs: 30,
+        ca_cert_path: None,
+        proxy: None,
+        max_points: 0,
+        deadline_ms: 0,
+        max_request_bytes: 0,
+        max_response_bytes: 0,
+        max_concurrent_calls: 0,
     })
 }
 
@@ -48,6 +57,7 @@ fn scope(endpoint: &Endpoint, collection: &str, limit: u64) -> Scope {
         score_threshold: None,
         with_payload: true,
         payload_fields: None,
+        hnsw_ef: None,
         endpoint: endpoint.clone(),
     }
 }
@@ -143,7 +153,8 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
             let payload = Payload::try_from(serde_json::json!({
                 "year": year,
                 "color": "red",
-                "body": body
+                "body": body,
+                "meta": {"kind": if id == 0 { "snack" } else { "other" }}
             }))
             .map_err(|err| err.to_string())?;
             Ok(PointStruct::new(
@@ -198,6 +209,7 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
 
     let mut nearest_scope = scope(endpoint, &name, 2);
     nearest_scope.using = Some("dense".to_string());
+    nearest_scope.hnsw_ef = Some(64);
     let nearest = run_nearest(&QueryRequest {
         scope: nearest_scope.clone(),
         vector: vec![1.0, 0.0, 0.0, 0.0],
@@ -277,6 +289,8 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
         text_field: "body".to_string(),
         fusion: Fusion::Rrf,
         prefetch_limit: 10,
+        k: Some(1.5),
+        b: Some(0.5),
     })?;
     assert!(
         !hybrid_text.is_empty(),
@@ -320,6 +334,7 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
     );
 
     let mut hybrid_scope = scope(endpoint, &name, 3);
+    hybrid_scope.hnsw_ef = Some(32);
     let hybrid = run_hybrid(&HybridRequest {
         scope: hybrid_scope.clone(),
         dense: vec![1.0, 0.0, 0.0, 0.0],
@@ -350,6 +365,7 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
 
     let mut recommend_scope = scope(endpoint, &name, 2);
     recommend_scope.using = Some("dense".to_string());
+    recommend_scope.hnsw_ef = Some(32);
     let recommended = run_recommend(&RecommendRequest {
         scope: recommend_scope,
         positive_ids: vec![0.into()],
@@ -363,6 +379,7 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
 
     let mut discover_scope = scope(endpoint, &name, 2);
     discover_scope.using = Some("dense".to_string());
+    discover_scope.hnsw_ef = Some(32);
     let discovered = run_discover(
         "qdrant_discover",
         &DiscoverRequest {
@@ -404,6 +421,151 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
     let names = list_collections(endpoint)?;
     assert!(names.iter().any(|item| item == &name), "{names:?}");
 
+    // filter_sql lowering against the live server.
+    let mut sql_filtered = scope(endpoint, &name, 10);
+    sql_filtered.using = Some("dense".to_string());
+    sql_filtered.filter =
+        parse_filter_sql("year >= 2024 AND color = 'red' AND NOT body = 'cashew granola snack'")?;
+    let sql_rows = run_nearest(&QueryRequest {
+        scope: sql_filtered,
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+    })?;
+    let mut sql_ids: Vec<String> = sql_rows.iter().map(|row| row.id.clone()).collect();
+    sql_ids.sort();
+    assert_eq!(sql_ids, vec!["1".to_string(), "2".to_string()]);
+
+    // Checked raw request with hnsw_ef, exact, filter_sql, and payload selection.
+    let raw_rows = crate::raw::run_raw_query(
+        &name,
+        r#"{"query":[1.0,0.0,0.0,0.0],"using":"dense","limit":3,"params":{"hnsw_ef":32,"exact":true},"filter_sql":"year = 2024 AND color = 'red' AND NOT body = 'cashew granola snack'","payload_fields":["year","meta.kind"]}"#,
+        endpoint,
+    )?;
+    let mut raw_ids: Vec<String> = raw_rows.iter().map(|row| row.id.clone()).collect();
+    raw_ids.sort();
+    assert_eq!(raw_ids, vec!["1".to_string(), "2".to_string()]);
+    assert!(raw_rows.iter().all(|row| row.payload.contains("year")
+        && row.payload.contains("meta")
+        && !row.payload.contains("color")));
+    let raw_text = crate::raw::run_raw_query(
+        &name,
+        r#"{"query":{"text":"cashew","k":1.5,"b":0.5},"using":"body","limit":2}"#,
+        endpoint,
+    )?;
+    assert!(!raw_text.is_empty());
+
+    // Typed scan: scroll leaves score NULL and projection selects only requested fields.
+    let scroll_bind = TypedScanBind {
+        fields: parse_fields("year BIGINT, meta.kind VARCHAR, color VARCHAR, body VARCHAR")?,
+        query: None,
+        scope: scope(endpoint, &name, 10),
+    };
+    let typed_scroll = run_typed(&scroll_bind, &["year".to_string(), "meta.kind".to_string()])?;
+    assert_eq!(typed_scroll.len(), 4);
+    assert!(typed_scroll.iter().all(|row| row.score.is_none()));
+    // count(*) projects zero payload columns; the scan still returns every row.
+    let zero_projection = run_typed(&scroll_bind, &[])?;
+    assert_eq!(zero_projection.len(), 4);
+    assert!(
+        zero_projection
+            .iter()
+            .all(|row| row.payload.is_empty() && row.score.is_none())
+    );
+    let first = typed_scroll
+        .iter()
+        .find(|row| row.id == "0")
+        .expect("point 0 must be scanned");
+    assert_eq!(
+        first
+            .payload
+            .get("meta")
+            .and_then(|meta| meta.get("kind"))
+            .and_then(|kind| kind.as_str()),
+        Some("snack")
+    );
+    assert!(first.payload.contains_key("year"));
+    assert!(!first.payload.contains_key("color"));
+
+    // Typed scan with a nearest query returns scores and server order.
+    let mut typed_scope = scope(endpoint, &name, 2);
+    typed_scope.using = Some("dense".to_string());
+    typed_scope.hnsw_ef = Some(64);
+    let nearest_bind = TypedScanBind {
+        fields: parse_fields("year BIGINT, meta.kind VARCHAR")?,
+        query: Some(vec![1.0, 0.0, 0.0, 0.0]),
+        scope: typed_scope,
+    };
+    let typed_nearest = run_typed(&nearest_bind, &["year".to_string()])?;
+    assert_eq!(typed_nearest.len(), 2);
+    assert_eq!(typed_nearest[0].id, "0");
+    assert!(typed_nearest[0].score.unwrap() > 0.9);
+    assert!(!typed_nearest[0].payload.contains_key("meta"));
+
+    // qdrant_max_points is enforced for paged queries and raw requests.
+    let mut limited_endpoint = endpoint.clone();
+    limited_endpoint.max_points = 2;
+    let mut limited_scope = scope(&limited_endpoint, &name, 3);
+    limited_scope.using = Some("dense".to_string());
+    let budget_error = run_nearest(&QueryRequest {
+        scope: limited_scope,
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+    })
+    .expect_err("a limit above qdrant_max_points must fail");
+    assert!(budget_error.contains("qdrant_max_points"), "{budget_error}");
+    let raw_budget_error = crate::raw::run_raw_query(
+        &name,
+        r#"{"query":[1.0,0.0,0.0,0.0],"using":"dense","limit":3}"#,
+        &limited_endpoint,
+    )
+    .expect_err("a raw limit above qdrant_max_points must fail");
+    assert!(
+        raw_budget_error.contains("qdrant_max_points"),
+        "{raw_budget_error}"
+    );
+
+    let mut upsert_limited = endpoint.clone();
+    upsert_limited.max_points = 1;
+    let upsert_budget_error = upsert_batch(&UpsertBind {
+        collection: name.clone(),
+        ids: vec!["900".to_string(), "901".to_string()],
+        vectors: vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]],
+        payloads: vec!["{}".to_string(), "{}".to_string()],
+        using: Some("dense".to_string()),
+        endpoint: upsert_limited,
+    })
+    .expect_err("an upsert batch above qdrant_max_points must fail");
+    assert!(
+        upsert_budget_error.contains("qdrant_max_points"),
+        "{upsert_budget_error}"
+    );
+
+    let mut response_limited = endpoint.clone();
+    response_limited.max_response_bytes = 32;
+    let mut response_scope = scope(&response_limited, &name, 1);
+    response_scope.using = Some("dense".to_string());
+    let response_error = run_nearest(&QueryRequest {
+        scope: response_scope,
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+    })
+    .expect_err("a tiny response budget must fail");
+    assert!(
+        response_error.contains("qdrant_max_response_bytes"),
+        "{response_error}"
+    );
+
+    let mut request_limited = endpoint.clone();
+    request_limited.max_request_bytes = 16;
+    let mut request_scope = scope(&request_limited, &name, 1);
+    request_scope.using = Some("dense".to_string());
+    let request_error = run_nearest(&QueryRequest {
+        scope: request_scope,
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+    })
+    .expect_err("a tiny request budget must fail");
+    assert!(
+        request_error.contains("qdrant_max_request_bytes"),
+        "{request_error}"
+    );
+
     let info_client = client.clone();
     let info_name = name.clone();
     let info = block_on(async move { info_client.collection_info(info_name).await })
@@ -440,6 +602,22 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
         "large limits must cross the 128-row page"
     );
 
+    // Qdrant filter semantics caveat: NOT and != also match points where the
+    // field is missing. The bulk points have no `color` field.
+    let mut missing_field_scope = scope(endpoint, &name, 5);
+    missing_field_scope.using = Some("dense".to_string());
+    missing_field_scope.filter = parse_filter_sql("NOT color = 'red'")?;
+    let missing_field_rows = run_nearest(&QueryRequest {
+        scope: missing_field_scope,
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+    })?;
+    assert!(!missing_field_rows.is_empty());
+    assert!(
+        missing_field_rows
+            .iter()
+            .all(|row| !row.payload.contains("\"color\""))
+    );
+
     let hybrid_paged = run_hybrid_text(&HybridTextRequest {
         scope: scope(endpoint, &name, 130),
         dense: vec![1.0, 0.0, 0.0, 0.0],
@@ -450,6 +628,8 @@ fn live(endpoint: &Endpoint) -> Result<(), String> {
         text_field: "body".to_string(),
         fusion: Fusion::Rrf,
         prefetch_limit: 100,
+        k: None,
+        b: None,
     })?;
     let distinct: std::collections::HashSet<&str> =
         hybrid_paged.iter().map(|row| row.id.as_str()).collect();

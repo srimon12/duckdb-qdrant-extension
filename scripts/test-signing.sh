@@ -30,7 +30,7 @@ head -c 1200000 /dev/urandom >"$work/body"
 	dd if=/dev/zero bs=1 count=96 2>/dev/null
 	field "C_STRUCT_UNSTABLE"
 	field "test-1"
-	field "v2.0.0"
+	field "v2.0.1"
 	field "linux_amd64"
 	field "4"
 	dd if=/dev/zero bs=1 count=256 2>/dev/null
@@ -63,15 +63,51 @@ whole_file=$(openssl dgst -sha256 -binary <"$work/qdrant.duckdb_extension" | od 
 pass "the signing hash differs from sha256sum"
 
 # 4. The tree builder reads the footer and publishes both paths.
-"$root/scripts/build-extension-repo.sh" "$work/qdrant.duckdb_extension" "$work/repo" \
-	"$root/keys/qdrant-release.pub.pem" "$root/keys/qdrant-reserve.pub.pem" >/dev/null 2>&1
-[ -f "$work/repo/v2.0.0/linux_amd64/qdrant.duckdb_extension.gz" ] ||
+REPOSITORY_URL="https://extensions.example.test/qdrant" \
+	"$root/scripts/build-extension-repo.sh" "$work/qdrant.duckdb_extension" "$work/repo" \
+	"$work/test.pub.pem" "$root/keys/qdrant-reserve.pub.pem" >/dev/null 2>&1
+[ -f "$work/repo/v2.0.1/linux_amd64/qdrant.duckdb_extension.gz" ] ||
 	fail "missing the latest path"
-[ -f "$work/repo/qdrant/test-1/v2.0.0/linux_amd64/qdrant.duckdb_extension.gz" ] ||
+[ -f "$work/repo/qdrant/test-1/v2.0.1/linux_amd64/qdrant.duckdb_extension.gz" ] ||
 	fail "missing the versioned path"
 [ "$(grep -c 'BEGIN PUBLIC KEY' "$work/repo/.well-known/duckdb-extension-repo.json")" = 2 ] ||
 	fail "the repository key file does not list both keys"
-pass "the repository tree has the latest path, the versioned path and both keys"
+grep -q '"version": 1' "$work/repo/.well-known/duckdb-extension-repo.json" ||
+	fail "the metadata file has no version field"
+grep -q '"repository_url": "https://extensions.example.test/qdrant"' \
+	"$work/repo/.well-known/duckdb-extension-repo.json" ||
+	fail "the metadata file has no repository_url field"
+pass "the repository tree has the latest path, the versioned path, both keys and metadata"
+
+# 4b. The builder refuses a signature from a key the repository does not publish.
+openssl genrsa -out "$work/other.private.pem" 2048 2>/dev/null
+cp "$work/qdrant.duckdb_extension" "$work/other.duckdb_extension"
+"$root/scripts/sign-extension.sh" sign "$work/other.duckdb_extension" "$work/other.private.pem" >/dev/null
+if "$root/scripts/build-extension-repo.sh" "$work/other.duckdb_extension" "$work/repo-other" \
+	"$root/keys/qdrant-release.pub.pem" "$root/keys/qdrant-reserve.pub.pem" >/dev/null 2>&1; then
+	fail "the builder accepted a signature from an unknown key"
+fi
+pass "the builder refuses a signature from an unknown key"
+
+# 4c. Unsafe repository URLs, version segments, and footer fields are refused.
+for bad_url in "http://extensions.example.test/qdrant" "https://extensions.example.test/qdrant/" 'https://extensions.example.test/"qdrant'; do
+	if REPOSITORY_URL="$bad_url" \
+		"$root/scripts/build-extension-repo.sh" "$work/qdrant.duckdb_extension" "$work/repo-bad-url" \
+		"$work/test.pub.pem" >/dev/null 2>&1; then
+		fail "the builder accepted unsafe REPOSITORY_URL: $bad_url"
+	fi
+done
+if EXTENSION_VERSION="../../escape" \
+	"$root/scripts/build-extension-repo.sh" "$work/qdrant.duckdb_extension" "$work/repo-bad-version" \
+	"$work/test.pub.pem" >/dev/null 2>&1; then
+	fail "the builder accepted a traversal EXTENSION_VERSION"
+fi
+if EXTENSION_VERSION="bad version" \
+	"$root/scripts/build-extension-repo.sh" "$work/qdrant.duckdb_extension" "$work/repo-bad-space" \
+	"$work/test.pub.pem" >/dev/null 2>&1; then
+	fail "the builder accepted a space in EXTENSION_VERSION"
+fi
+pass "the builder refuses unsafe repository URLs and path segments"
 
 # 5. The builder refuses an unsigned build.
 cat "$work/body" >"$work/unsigned.duckdb_extension"
@@ -79,7 +115,7 @@ cat "$work/body" >"$work/unsigned.duckdb_extension"
 	dd if=/dev/zero bs=1 count=96 2>/dev/null
 	field "C_STRUCT_UNSTABLE"
 	field "test-1"
-	field "v2.0.0"
+	field "v2.0.1"
 	field "linux_amd64"
 	field "4"
 	dd if=/dev/zero bs=1 count=256 2>/dev/null

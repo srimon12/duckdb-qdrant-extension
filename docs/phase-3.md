@@ -33,11 +33,29 @@ SELECT * FROM qdrant_scroll(
 
 `payload_fields` works the same way as in phase 2.
 
+## Typed scan
+
+For joins and `GROUP BY`, use `qdrant_scan` rather than an attached catalog (the
+DuckDB v2 C API has no storage/catalog `ATTACH` hook). It returns `_qdrant_id`,
+nullable `_qdrant_score`, and typed payload columns with projection pushdown;
+see [Typed scan for joins](../README.md#typed-scan-for-joins).
+
 ## Upsert
 
 Upsert is frozen. The code stays for tests and small writes, but it is not a
 loader and gets no new features: a snapshot or the source pipeline owns bulk
 load. It is not update-by-filter, not delete, and not a payload patch.
+
+Writes are gated off by default. Enable them for the session first:
+
+```sql
+SET qdrant_allow_writes = true;
+```
+
+This setting is a guard against accidental writes, not a privilege boundary: any
+SQL user who can run `SET` can enable it. Use Qdrant API keys/ACLs or restricted
+database access for real write control. `qdrant_max_points` also bounds the
+number of points in one `qdrant_upsert` batch.
 
 The batch form sends one RPC:
 

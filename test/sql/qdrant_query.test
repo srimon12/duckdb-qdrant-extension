@@ -9,14 +9,19 @@ SELECT count(*) FROM duckdb_functions()
 WHERE function_name IN (
     'qdrant_query',
     'qdrant_hybrid',
+    'qdrant_hybrid_text',
+    'qdrant_text',
+    'qdrant_batch',
     'qdrant_recommend',
     'qdrant_discover',
     'qdrant_context',
     'qdrant_scroll',
     'qdrant_collections',
     'qdrant_collection_info',
+    'qdrant_scan',
+    'qdrant_raw_query',
     'qdrant_upsert',
     'qdrant_upsert_one'
 );
 ----
-10
+15

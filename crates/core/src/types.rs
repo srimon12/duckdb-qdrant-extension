@@ -8,16 +8,23 @@ use qdrant_client::qdrant::with_payload_selector::SelectorOptions;
 use qdrant_client::qdrant::{
     Condition, ContextInputBuilder, DiscoverInputBuilder, Filter, Fusion, MinShould,
     PayloadIncludeSelector, PointId, PrefetchQueryBuilder, Query, QueryPoints, QueryPointsBuilder,
-    Range, RecommendInputBuilder, RecommendStrategy, TextQueryBuilder, VectorInput, query,
+    Range, RecommendInputBuilder, RecommendStrategy, SearchParamsBuilder, TextQueryBuilder,
+    VectorInput, query,
 };
 use serde_json::Value;
 
 use crate::client::Endpoint;
+use crate::filter_sql::parse_filter_sql;
 
 pub const DEFAULT_URL: &str = "http://localhost:6334";
 pub const DEFAULT_LIMIT: u64 = 10;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 pub const PAGE_SIZE: u64 = 128;
+pub const DEFAULT_MAX_POINTS: u64 = 100_000;
+pub const DEFAULT_DEADLINE_MS: u64 = 300_000;
+pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
+pub const DEFAULT_MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_CONCURRENT_CALLS: u64 = 8;
 
 #[derive(Clone)]
 pub struct Scope {
@@ -28,6 +35,7 @@ pub struct Scope {
     pub score_threshold: Option<f32>,
     pub with_payload: bool,
     pub payload_fields: Option<Vec<String>>,
+    pub hnsw_ef: Option<u64>,
     pub endpoint: Endpoint,
 }
 
@@ -65,6 +73,8 @@ pub struct HybridTextRequest {
     pub text_field: String,
     pub fusion: Fusion,
     pub prefetch_limit: u64,
+    pub k: Option<f32>,
+    pub b: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +125,13 @@ pub fn dense_vector(values: Vec<Option<f64>>) -> Result<Vec<f32>, String> {
                 "query vector contains a non-finite value at index {index}"
             ));
         }
-        vector.push(value as f32);
+        let converted = value as f32;
+        if !converted.is_finite() {
+            return Err(format!(
+                "query vector value at index {index} is out of range for f32"
+            ));
+        }
+        vector.push(converted);
     }
     Ok(vector)
 }
@@ -128,6 +144,18 @@ pub fn parse_filter(text: &str) -> Result<Option<Filter>, String> {
     let value: Value =
         serde_json::from_str(text).map_err(|err| format!("invalid filter JSON: {err}"))?;
     Ok(Some(filter_from_value(&value)?))
+}
+
+/// Choose exactly one filter source: Qdrant JSON or lowered `filter_sql`.
+pub fn parse_scope_filter(filter: &str, filter_sql: &str) -> Result<Option<Filter>, String> {
+    if !filter.trim().is_empty() && !filter_sql.trim().is_empty() {
+        return Err("pass either filter or filter_sql, not both".to_string());
+    }
+    if !filter_sql.trim().is_empty() {
+        parse_filter_sql(filter_sql)
+    } else {
+        parse_filter(filter)
+    }
 }
 
 pub fn payload_selector(with_payload: bool, fields: Option<&[String]>) -> SelectorOptions {
@@ -152,6 +180,9 @@ pub fn decorate(scope: &Scope, mut query: QueryPointsBuilder) -> QueryPointsBuil
     }
     if let Some(threshold) = scope.score_threshold {
         query = query.score_threshold(threshold);
+    }
+    if let Some(ef) = scope.hnsw_ef {
+        query = query.params(SearchParamsBuilder::default().hnsw_ef(ef).build());
     }
     query
 }
@@ -198,9 +229,12 @@ pub fn hybrid_text_query(request: &HybridTextRequest, offset: u64) -> QueryPoint
     if let Some(using) = &request.dense_using {
         dense = dense.using(using.clone());
     }
+    if let Some(ef) = request.scope.hnsw_ef {
+        dense = dense.params(SearchParamsBuilder::default().hnsw_ef(ef).build());
+    }
     let text = PrefetchQueryBuilder::default()
         .using(request.text_field.clone())
-        .query(text_query(&request.text, None, None))
+        .query(text_query(&request.text, request.k, request.b))
         .limit(request.prefetch_limit);
     decorate(
         &request.scope,
@@ -292,6 +326,9 @@ pub fn hybrid_query(request: &HybridRequest, offset: u64) -> QueryPointsBuilder 
         .limit(request.prefetch_limit);
     if let Some(using) = &request.dense_using {
         dense = dense.using(using.clone());
+    }
+    if let Some(ef) = request.scope.hnsw_ef {
+        dense = dense.params(SearchParamsBuilder::default().hnsw_ef(ef).build());
     }
     let sparse = PrefetchQueryBuilder::default()
         .using(request.sparse_using.clone())
@@ -402,6 +439,9 @@ pub fn parse_payload_fields(text: &str) -> Result<Option<Vec<String>>, String> {
             let field = item
                 .as_str()
                 .ok_or_else(|| "payload_fields entries must be strings".to_string())?;
+            if field.trim().is_empty() {
+                return Err("payload_fields entries must be non-empty strings".to_string());
+            }
             fields.push(field.to_string());
         }
         return Ok(Some(fields));
@@ -572,6 +612,15 @@ fn min_should(value: &Value) -> Result<MinShould, String> {
         }
     }
     let min_count = min_count.ok_or_else(|| "min_should.min_count is required".to_string())?;
+    if conditions.is_empty() {
+        return Err("min_should.conditions must not be empty".to_string());
+    }
+    if min_count == 0 {
+        return Err("min_should.min_count must be greater than 0".to_string());
+    }
+    if min_count > conditions.len() as u64 {
+        return Err("min_should.min_count is above the condition count".to_string());
+    }
     Ok(MinShould {
         conditions,
         min_count,
@@ -596,6 +645,12 @@ fn condition_from_value(value: &Value) -> Result<Condition, String> {
     {
         return Ok(Condition::from(filter_from_value(value)?));
     }
+    if object.contains_key("key") {
+        return field_condition(object);
+    }
+    if object.len() != 1 {
+        return Err("filter condition must have exactly one operator".to_string());
+    }
     if let Some(body) = object.get("is_empty") {
         return Ok(Condition::is_empty(object_key(body, "is_empty")?));
     }
@@ -614,9 +669,6 @@ fn condition_from_value(value: &Value) -> Result<Condition, String> {
     if let Some(body) = object.get("nested") {
         return nested_condition(body);
     }
-    if object.contains_key("key") {
-        return field_condition(object);
-    }
     Err("unsupported filter condition".to_string())
 }
 
@@ -633,6 +685,11 @@ fn nested_condition(value: &Value) -> Result<Condition, String> {
     let object = value
         .as_object()
         .ok_or_else(|| "nested condition must be a JSON object".to_string())?;
+    for key in object.keys() {
+        if !matches!(key.as_str(), "key" | "filter") {
+            return Err(format!("unsupported nested condition field {key}"));
+        }
+    }
     let key = object
         .get("key")
         .and_then(Value::as_str)
@@ -718,6 +775,9 @@ fn match_any(key: &str, value: &Value) -> Result<Condition, String> {
     let array = value
         .as_array()
         .ok_or_else(|| format!("match.any on {key} must be an array"))?;
+    if array.is_empty() {
+        return Err(format!("match.any on {key} must not be empty"));
+    }
     if array.iter().all(Value::is_string) {
         let values = array
             .iter()
@@ -740,6 +800,7 @@ fn range_condition(key: &str, value: &Value) -> Result<Condition, String> {
         .as_object()
         .ok_or_else(|| format!("range on {key} must be a JSON object"))?;
     let mut range = Range::default();
+    let mut any_bound = false;
     for (name, child) in object {
         let number = child
             .as_f64()
@@ -751,6 +812,10 @@ fn range_condition(key: &str, value: &Value) -> Result<Condition, String> {
             "lte" => range.lte = Some(number),
             other => return Err(format!("unsupported range field {other} on {key}")),
         }
+        any_bound = true;
+    }
+    if !any_bound {
+        return Err(format!("range on {key} needs at least one bound"));
     }
     Ok(Condition::range(key, range))
 }
@@ -775,7 +840,12 @@ fn point_ids(value: &Value) -> Result<Vec<PointId>, String> {
                 })?;
                 Ok(PointId::from(id))
             }
-            Value::String(text) => Ok(PointId::from(text.clone())),
+            Value::String(text) => {
+                if text.is_empty() {
+                    return Err("has_id strings must not be empty".to_string());
+                }
+                Ok(PointId::from(text.clone()))
+            }
             _ => Err("has_id values must be non-negative integers or UUID strings".to_string()),
         })
         .collect()
@@ -824,6 +894,10 @@ mod tests {
     #[test]
     fn empty_filter_text_is_absent() {
         assert!(parse_filter("  ").unwrap().is_none());
+        assert!(parse_scope_filter("", "").unwrap().is_none());
+        assert!(parse_scope_filter(r#"{"must":[]}"#, "").unwrap().is_some());
+        assert!(parse_scope_filter("", "year = 1").unwrap().is_some());
+        assert!(parse_scope_filter(r#"{"must":[]}"#, "year = 1").is_err());
     }
 
     #[test]
@@ -838,6 +912,34 @@ mod tests {
             dense_vector(vec![Some(0.5), Some(-1.0)]).unwrap(),
             vec![0.5, -1.0]
         );
+        let error = dense_vector(vec![Some(1e300)]).unwrap_err();
+        assert!(error.contains("out of range for f32"), "{error}");
+        assert!(dense_vector(vec![Some(f64::INFINITY)]).is_err());
+    }
+
+    #[test]
+    fn rejects_loose_filter_shapes() {
+        assert!(parse_filter(r#"{"min_should":{"conditions":[],"min_count":1}}"#).is_err());
+        assert!(
+            parse_filter(
+                r#"{"min_should":{"conditions":[{"key":"a","match":{"value":1}}],"min_count":0}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_filter(
+                r#"{"min_should":{"conditions":[{"key":"a","match":{"value":1}}],"min_count":2}}"#
+            )
+            .is_err()
+        );
+        assert!(parse_filter(r#"{"must":[{"key":"a","match":{"any":[]}}]}"#).is_err());
+        assert!(parse_filter(r#"{"must":[{"key":"a","range":{}}]}"#).is_err());
+        assert!(parse_filter(r#"{"must":[{"key":"a","range":{"gte":1},"extra":true}]}"#).is_err());
+        assert!(parse_filter(r#"{"must":[{"is_null":{"key":"a"},"extra":1}]}"#).is_err());
+        assert!(
+            parse_filter(r#"{"must":[{"nested":{"key":"a","filter":{},"extra":1}}]}"#).is_err()
+        );
+        assert!(parse_filter(r#"{"must":[{"has_id":[""]}]}"#).is_err());
     }
 
     #[test]
@@ -851,10 +953,18 @@ mod tests {
                 score_threshold: None,
                 with_payload: true,
                 payload_fields: None,
+                hnsw_ef: None,
                 endpoint: crate::client::Endpoint {
                     url: DEFAULT_URL.to_string(),
                     api_key: None,
                     timeout_secs: DEFAULT_TIMEOUT_SECS,
+                    ca_cert_path: None,
+                    proxy: None,
+                    max_points: 0,
+                    deadline_ms: 0,
+                    max_request_bytes: 0,
+                    max_response_bytes: 0,
+                    max_concurrent_calls: 0,
                 },
             },
             text: "cashew granola bars".to_string(),
@@ -889,10 +999,18 @@ mod tests {
             score_threshold: None,
             with_payload: true,
             payload_fields: None,
+            hnsw_ef: None,
             endpoint: crate::client::Endpoint {
                 url: DEFAULT_URL.to_string(),
                 api_key: None,
                 timeout_secs: DEFAULT_TIMEOUT_SECS,
+                ca_cert_path: None,
+                proxy: None,
+                max_points: 0,
+                deadline_ms: 0,
+                max_request_bytes: 0,
+                max_response_bytes: 0,
+                max_concurrent_calls: 0,
             },
         }
     }
@@ -982,28 +1100,49 @@ mod tests {
 
     #[test]
     fn hybrid_text_sends_dense_and_text_prefetches() {
+        let mut hybrid_scope = scope(10);
+        hybrid_scope.hnsw_ef = Some(64);
         let request = HybridTextRequest {
-            scope: scope(10),
+            scope: hybrid_scope,
             dense: vec![0.1, 0.2],
             dense_using: Some("dense".to_string()),
             text: "granola".to_string(),
             text_field: "text".to_string(),
             fusion: Fusion::Rrf,
             prefetch_limit: 100,
+            k: Some(1.5),
+            b: Some(0.5),
         };
         let query = hybrid_text_query(&request, 128).build();
         assert_eq!(query.prefetch.len(), 2);
         assert_eq!(query.prefetch[0].using.as_deref(), Some("dense"));
+        assert_eq!(
+            query.prefetch[0]
+                .params
+                .as_ref()
+                .and_then(|params| params.hnsw_ef),
+            Some(64)
+        );
         assert_eq!(query.prefetch[1].using.as_deref(), Some("text"));
         assert_eq!(query.prefetch[1].limit, Some(100));
         assert_eq!(query.offset, Some(128));
-        assert!(matches!(
-            query.prefetch[1]
-                .query
-                .as_ref()
-                .and_then(|query| query.variant.as_ref()),
-            Some(query::Variant::Text(_))
-        ));
+        let text_prefetch = query.prefetch[1]
+            .query
+            .as_ref()
+            .and_then(|query| query.variant.as_ref());
+        assert!(matches!(text_prefetch, Some(query::Variant::Text(_))));
+        let Some(query::Variant::Text(text_query)) = text_prefetch else {
+            panic!("expected a text prefetch");
+        };
+        assert_eq!(
+            text_query.scoring,
+            Some(qdrant_client::qdrant::text_query::Scoring::Bm25(
+                Bm25Params {
+                    k: Some(1.5),
+                    b: Some(0.5),
+                }
+            ))
+        );
         assert!(matches!(
             query.query.and_then(|query| query.variant),
             Some(query::Variant::Fusion(_))
@@ -1021,10 +1160,18 @@ mod tests {
                 score_threshold: Some(0.75),
                 with_payload: true,
                 payload_fields: None,
+                hnsw_ef: Some(32),
                 endpoint: crate::client::Endpoint {
                     url: DEFAULT_URL.to_string(),
                     api_key: None,
                     timeout_secs: DEFAULT_TIMEOUT_SECS,
+                    ca_cert_path: None,
+                    proxy: None,
+                    max_points: 0,
+                    deadline_ms: 0,
+                    max_request_bytes: 0,
+                    max_response_bytes: 0,
+                    max_concurrent_calls: 0,
                 },
             },
             vector: vec![0.1, 0.2],
@@ -1034,6 +1181,10 @@ mod tests {
         assert_eq!(query.limit, Some(50));
         assert_eq!(query.using.as_deref(), Some("dense"));
         assert_eq!(query.score_threshold, Some(0.75));
+        assert_eq!(
+            query.params.as_ref().and_then(|params| params.hnsw_ef),
+            Some(32)
+        );
         assert!(query.filter.is_some());
     }
 }

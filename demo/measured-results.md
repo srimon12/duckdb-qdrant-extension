@@ -1,7 +1,9 @@
 # Frozen demo results
 
 This is a snapshot of one measured run, not a live query. Re-run
-`demo/report.py` to produce current numbers.
+`demo/report.py` to produce current numbers. The run below used Qdrant 1.20.2
+and DuckDB 2.0.0; the current supported baseline is Qdrant 1.20.4 and DuckDB
+2.0.1, and the measurements have not been repeated on the patch releases.
 
 Provenance:
 

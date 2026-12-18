@@ -17,7 +17,7 @@ Prerequisites, in order:
 
 Run:
     configure/venv/Scripts/python.exe demo/report.py
-    # or: uv run --with duckdb==2.0.0 demo/report.py --out out/report.md
+    # or: uv run --with duckdb==2.0.1 demo/report.py --out out/report.md
 
 Writes out/report.md by default.
 """

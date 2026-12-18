@@ -4,9 +4,9 @@ use std::sync::Mutex;
 
 use duckdb_neo::{
     Result,
-    bind_arguments::BindArgument,
+    bind_arguments::BindArguments,
     connection::Context,
-    data_chunk::DataChunkRef,
+    data_chunk::DataChunk,
     error::Error,
     extension::Extension,
     signature::{FunctionDocumentationBuilder, FunctionParameter, SignatureBuilder},
@@ -18,11 +18,15 @@ use duckdb_neo::{
 };
 
 use crate::CATEGORY;
-use crate::args::{failure, invalid, optional_string, required_string, required_vector};
+use crate::args::{
+    bm25_weight, failure, invalid, optional_hnsw_ef, optional_string, required_string,
+    required_vector, validate_bm25,
+};
 use crate::emit::{Fetched, declare_scored, write_scored};
 use crate::run::run_pages;
 use crate::types::{
-    HybridRequest, HybridTextRequest, hybrid_query, hybrid_text_query, parse_fusion, parse_sparse,
+    HybridRequest, HybridTextRequest, hybrid_query, hybrid_text_query, parse_fusion,
+    parse_payload_fields, parse_scope_filter, parse_sparse,
 };
 
 struct HybridTable;
@@ -35,27 +39,17 @@ impl TableFunctionCallbacks for HybridTable {
 
     fn init_global_state(
         &self,
-        _bind_data: &Self::BindData,
         _context: &Context,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<(Option<Self::GlobalState>, Option<usize>)> {
-        Ok((Some(Mutex::new(Fetched::new())), Some(1)))
-    }
-
-    fn init_local_state(
-        &self,
         _bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _context: &Context,
         _column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::LocalState>> {
-        Ok(None)
+    ) -> Result<Option<Self::GlobalState>> {
+        Ok(Some(Mutex::new(Fetched::new())))
     }
 
     fn bind(
         &self,
         context: &Context,
-        arguments: Vec<BindArgument>,
+        arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
         declare_scored(context, bind_handle)?;
@@ -73,13 +67,17 @@ impl TableFunctionCallbacks for HybridTable {
         let scope = crate::types::Scope {
             collection,
             limit: crate::args::positive_limit(&arguments, 4, 10)?,
-            filter: crate::types::parse_filter(&optional_string(&arguments, 6)?)
-                .map_err(invalid)?,
+            filter: parse_scope_filter(
+                &optional_string(&arguments, 6)?,
+                &optional_string(&arguments, 14)?,
+            )
+            .map_err(invalid)?,
             using: None,
             score_threshold: crate::args::score_threshold(&arguments, 9)?,
             with_payload: crate::settings::with_payload(context)?,
-            payload_fields: crate::types::parse_payload_fields(&optional_string(&arguments, 10)?)
+            payload_fields: parse_payload_fields(&optional_string(&arguments, 10)?)
                 .map_err(invalid)?,
+            hnsw_ef: optional_hnsw_ef(&arguments, 15)?,
             endpoint: crate::settings::endpoint(
                 context,
                 &optional_string(&arguments, 11)?,
@@ -103,6 +101,8 @@ impl TableFunctionCallbacks for HybridTable {
             sparse_using_text
         };
         let prefetch_limit = prefetch_raw as u64;
+        crate::client::enforce_budget(&scope.endpoint, scope.limit.max(prefetch_limit))
+            .map_err(invalid)?;
         Ok(HybridRequest {
             scope,
             dense,
@@ -116,11 +116,11 @@ impl TableFunctionCallbacks for HybridTable {
 
     fn exec(
         &self,
-        bind_data: &Self::BindData,
-        global_state: Option<&Self::GlobalState>,
-        _local_state: Option<&mut Self::LocalState>,
         _context: &Context,
-        mut output: DataChunkRef<'_>,
+        bind_data: &Self::BindData,
+        _local_state: Option<&mut Self::LocalState>,
+        global_state: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
         let state =
@@ -131,7 +131,7 @@ impl TableFunctionCallbacks for HybridTable {
         scan.load(|| run_hybrid(bind_data).map_err(failure))?;
         let capacity = output.capacity()?;
         let (start, end) = scan.window(capacity);
-        write_scored(&mut output, &scan.rows, start, end - start)?;
+        write_scored(output, &scan.rows, start, end - start)?;
         scan.next = end;
         Ok(())
     }
@@ -143,6 +143,7 @@ pub fn run_hybrid(
     let request = request.clone();
     // One candidate pool for every page, or the fused order shifts between pages.
     let coverage = request.scope.limit.max(request.prefetch_limit);
+    crate::client::enforce_budget(&request.scope.endpoint, coverage)?;
     run_pages(&request.scope, "qdrant_hybrid", |offset, page| {
         let mut scoped = request.clone();
         scoped.scope.limit = page;
@@ -158,27 +159,17 @@ impl TableFunctionCallbacks for HybridTextTable {
 
     fn init_global_state(
         &self,
-        _bind_data: &Self::BindData,
         _context: &Context,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<(Option<Self::GlobalState>, Option<usize>)> {
-        Ok((Some(Mutex::new(Fetched::new())), Some(1)))
-    }
-
-    fn init_local_state(
-        &self,
         _bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _context: &Context,
         _column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::LocalState>> {
-        Ok(None)
+    ) -> Result<Option<Self::GlobalState>> {
+        Ok(Some(Mutex::new(Fetched::new())))
     }
 
     fn bind(
         &self,
         context: &Context,
-        arguments: Vec<BindArgument>,
+        arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
         declare_scored(context, bind_handle)?;
@@ -207,13 +198,17 @@ impl TableFunctionCallbacks for HybridTextTable {
         let scope = crate::types::Scope {
             collection,
             limit: crate::args::positive_limit(&arguments, 7, 10)?,
-            filter: crate::types::parse_filter(&optional_string(&arguments, 8)?)
-                .map_err(invalid)?,
+            filter: parse_scope_filter(
+                &optional_string(&arguments, 8)?,
+                &optional_string(&arguments, 14)?,
+            )
+            .map_err(invalid)?,
             using: None,
             score_threshold: crate::args::score_threshold(&arguments, 9)?,
             with_payload: crate::settings::with_payload(context)?,
-            payload_fields: crate::types::parse_payload_fields(&optional_string(&arguments, 10)?)
+            payload_fields: parse_payload_fields(&optional_string(&arguments, 10)?)
                 .map_err(invalid)?,
+            hnsw_ef: optional_hnsw_ef(&arguments, 15)?,
             endpoint: crate::settings::endpoint(
                 context,
                 &optional_string(&arguments, 11)?,
@@ -224,6 +219,11 @@ impl TableFunctionCallbacks for HybridTextTable {
                 },
             )?,
         };
+        let k = bm25_weight(&arguments, 16)?;
+        let b = bm25_weight(&arguments, 17)?;
+        validate_bm25(k, b)?;
+        crate::client::enforce_budget(&scope.endpoint, scope.limit.max(prefetch_raw as u64))
+            .map_err(invalid)?;
         Ok(HybridTextRequest {
             scope,
             dense,
@@ -232,16 +232,18 @@ impl TableFunctionCallbacks for HybridTextTable {
             text_field,
             fusion,
             prefetch_limit: prefetch_raw as u64,
+            k,
+            b,
         })
     }
 
     fn exec(
         &self,
-        bind_data: &Self::BindData,
-        global_state: Option<&Self::GlobalState>,
-        _local_state: Option<&mut Self::LocalState>,
         _context: &Context,
-        mut output: DataChunkRef<'_>,
+        bind_data: &Self::BindData,
+        _local_state: Option<&mut Self::LocalState>,
+        global_state: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
         let state = global_state
@@ -252,7 +254,7 @@ impl TableFunctionCallbacks for HybridTextTable {
         scan.load(|| run_hybrid_text(bind_data).map_err(failure))?;
         let capacity = output.capacity()?;
         let (start, end) = scan.window(capacity);
-        write_scored(&mut output, &scan.rows, start, end - start)?;
+        write_scored(output, &scan.rows, start, end - start)?;
         scan.next = end;
         Ok(())
     }
@@ -264,6 +266,7 @@ pub fn run_hybrid_text(
     let request = request.clone();
     // One candidate pool for every page, or the fused order shifts between pages.
     let coverage = request.scope.limit.max(request.prefetch_limit);
+    crate::client::enforce_budget(&request.scope.endpoint, coverage)?;
     run_pages(&request.scope, "qdrant_hybrid_text", |offset, page| {
         let mut scoped = request.clone();
         scoped.scope.limit = page;
@@ -290,6 +293,8 @@ pub fn register(extension: &Extension) -> Result<()> {
             .param(FunctionParameter::with_default("url", String::new()))
             .param(FunctionParameter::with_default("api_key", String::new()))
             .param(FunctionParameter::with_default("timeout_secs", 0_i64))
+            .param(FunctionParameter::with_default("filter_sql", String::new()))
+            .param(FunctionParameter::with_default("hnsw_ef", 0_i64))
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .description("Hybrid dense and sparse search fused with RRF or DBSF.")
@@ -320,10 +325,14 @@ pub fn register(extension: &Extension) -> Result<()> {
             .param(FunctionParameter::with_default("url", String::new()))
             .param(FunctionParameter::with_default("api_key", String::new()))
             .param(FunctionParameter::with_default("timeout_secs", 0_i64))
+            .param(FunctionParameter::with_default("filter_sql", String::new()))
+            .param(FunctionParameter::with_default("hnsw_ef", 0_i64))
+            .param(FunctionParameter::with_default("k", 1.2_f64))
+            .param(FunctionParameter::with_default("b", 0.75_f64))
             .documentation(
                 FunctionDocumentationBuilder::new()
                     .description(
-                        "Dense and BM25 text prefetch fused on the server with RRF or DBSF. No sparse vector. Returns id, score, and payload JSON.",
+                        "Dense and BM25 text prefetch fused on the server with RRF or DBSF. No sparse vector. k and b tune BM25 on the text leg (defaults 1.2 and 0.75; NaN or 0 sends no value). Returns id, score, and payload JSON.",
                     )
                     .add_example(
                         "RRF over dense and text",

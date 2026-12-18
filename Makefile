@@ -1,4 +1,4 @@
-.PHONY: clean clean_all sign repo
+.PHONY: clean clean_all sign repo test-signing test-repository-e2e
 
 PROJ_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 
@@ -10,7 +10,7 @@ USE_UNSTABLE_C_API=1
 CAPI_VERSION=2
 
 # Target DuckDB version
-TARGET_DUCKDB_VERSION=v2.0.0
+TARGET_DUCKDB_VERSION=v2.0.1
 
 all: configure debug
 
@@ -42,11 +42,19 @@ clean_all: clean_configure clean
 SIGNED_EXT ?= build/release/$(EXTENSION_NAME).duckdb_extension
 REPO_DIR ?= out/repository
 SIGNING_KEY ?=
+REPOSITORY_URL ?= https://srimon12.github.io/duckdb-qdrant-extension
+DUCKDB_CLI ?= duckdb
 
 sign:
 	@test -n "$(SIGNING_KEY)" || { echo "usage: make sign SIGNING_KEY=/path/to/private.pem"; exit 1; }
 	./scripts/sign-extension.sh sign "$(SIGNED_EXT)" "$(SIGNING_KEY)"
 
 repo:
-	./scripts/build-extension-repo.sh "$(SIGNED_EXT)" "$(REPO_DIR)" \
+	REPOSITORY_URL="$(REPOSITORY_URL)" ./scripts/build-extension-repo.sh "$(SIGNED_EXT)" "$(REPO_DIR)" \
 		keys/qdrant-release.pub.pem keys/qdrant-reserve.pub.pem
+
+test-signing:
+	bash scripts/test-signing.sh
+
+test-repository-e2e:
+	DUCKDB_CLI="$(DUCKDB_CLI)" bash scripts/test-repository-e2e.sh "$(SIGNED_EXT)"

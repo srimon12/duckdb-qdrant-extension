@@ -1,6 +1,6 @@
 //! Write fetched rows into a DuckDB chunk, one vector at a time.
 
-use duckdb_neo::{Result, data_chunk::DataChunkRef};
+use duckdb_neo::{Result, data_chunk::DataChunk};
 
 use crate::result::{BatchRow, QueryRow, ScrollRow};
 
@@ -34,7 +34,7 @@ impl<T> Fetched<T> {
 }
 
 pub fn write_scored(
-    output: &mut DataChunkRef<'_>,
+    output: &mut DataChunk<'_>,
     rows: &[QueryRow],
     start: usize,
     count: usize,
@@ -44,7 +44,7 @@ pub fn write_scored(
         id.set_size(count)?;
         let mut writer = id.writer()?;
         for index in 0..count {
-            writer.set(index, Some(&rows[start + index].id))?;
+            writer.set(index, &rows[start + index].id)?;
         }
     }
     {
@@ -52,7 +52,7 @@ pub fn write_scored(
         score.set_size(count)?;
         let mut writer = score.writer()?;
         for index in 0..count {
-            writer.set(index, Some(rows[start + index].score))?;
+            writer.set(index, &rows[start + index].score)?;
         }
     }
     {
@@ -60,14 +60,14 @@ pub fn write_scored(
         payload.set_size(count)?;
         let mut writer = payload.writer()?;
         for index in 0..count {
-            writer.set(index, Some(&rows[start + index].payload))?;
+            writer.set(index, &rows[start + index].payload)?;
         }
     }
     Ok(())
 }
 
 pub fn write_batch(
-    output: &mut DataChunkRef<'_>,
+    output: &mut DataChunk<'_>,
     rows: &[BatchRow],
     start: usize,
     count: usize,
@@ -77,7 +77,7 @@ pub fn write_batch(
         index.set_size(count)?;
         let mut writer = index.writer()?;
         for offset in 0..count {
-            writer.set(offset, Some(rows[start + offset].query_index as i64))?;
+            writer.set(offset, &(rows[start + offset].query_index as i64))?;
         }
     }
     {
@@ -85,7 +85,7 @@ pub fn write_batch(
         id.set_size(count)?;
         let mut writer = id.writer()?;
         for offset in 0..count {
-            writer.set(offset, Some(&rows[start + offset].id))?;
+            writer.set(offset, &rows[start + offset].id)?;
         }
     }
     {
@@ -93,7 +93,7 @@ pub fn write_batch(
         score.set_size(count)?;
         let mut writer = score.writer()?;
         for offset in 0..count {
-            writer.set(offset, Some(rows[start + offset].score))?;
+            writer.set(offset, &rows[start + offset].score)?;
         }
     }
     {
@@ -101,14 +101,14 @@ pub fn write_batch(
         payload.set_size(count)?;
         let mut writer = payload.writer()?;
         for offset in 0..count {
-            writer.set(offset, Some(&rows[start + offset].payload))?;
+            writer.set(offset, &rows[start + offset].payload)?;
         }
     }
     Ok(())
 }
 
 pub fn write_scroll(
-    output: &mut DataChunkRef<'_>,
+    output: &mut DataChunk<'_>,
     rows: &[ScrollRow],
     start: usize,
     count: usize,
@@ -118,7 +118,7 @@ pub fn write_scroll(
         id.set_size(count)?;
         let mut writer = id.writer()?;
         for index in 0..count {
-            writer.set(index, Some(&rows[start + index].id))?;
+            writer.set(index, &rows[start + index].id)?;
         }
     }
     {
@@ -126,7 +126,7 @@ pub fn write_scroll(
         payload.set_size(count)?;
         let mut writer = payload.writer()?;
         for index in 0..count {
-            writer.set(index, Some(&rows[start + index].payload))?;
+            writer.set(index, &rows[start + index].payload)?;
         }
     }
     Ok(())

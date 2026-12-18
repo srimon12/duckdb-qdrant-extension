@@ -61,8 +61,10 @@ fn point_id(id: &Option<PointId>) -> Result<String, String> {
 
 fn payload_json(payload: &HashMap<String, Value>) -> Result<String, String> {
     let mut object = serde_json::Map::new();
-    for (key, value) in payload {
-        object.insert(key.clone(), json_value(value)?);
+    let mut keys: Vec<&String> = payload.keys().collect();
+    keys.sort();
+    for key in keys {
+        object.insert(key.clone(), json_value(&payload[key])?);
     }
     serde_json::to_string(&object).map_err(|err| format!("payload JSON: {err}"))
 }
@@ -79,8 +81,10 @@ fn json_value(value: &Value) -> Result<serde_json::Value, String> {
         Kind::BoolValue(flag) => json!(flag),
         Kind::StructValue(fields) => {
             let mut object = serde_json::Map::new();
-            for (key, child) in &fields.fields {
-                object.insert(key.clone(), json_value(child)?);
+            let mut keys: Vec<&String> = fields.fields.keys().collect();
+            keys.sort();
+            for key in keys {
+                object.insert(key.clone(), json_value(&fields.fields[key])?);
             }
             serde_json::Value::Object(object)
         }
@@ -132,5 +136,18 @@ mod tests {
             ..ScoredPoint::default()
         };
         assert_eq!(scored_point_row(point).unwrap().id, "abc");
+    }
+
+    #[test]
+    fn payload_json_sorts_keys_for_stable_output() {
+        let payload = HashMap::from([
+            ("z".to_string(), string_value("last")),
+            ("a".to_string(), string_value("first")),
+            ("m".to_string(), string_value("middle")),
+        ]);
+        assert_eq!(
+            payload_json(&payload).unwrap(),
+            r#"{"a":"first","m":"middle","z":"last"}"#
+        );
     }
 }

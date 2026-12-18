@@ -1,16 +1,16 @@
 # Real-world workloads, Qdrant 1.20, and DuckDB VSS
 
 This is the design note behind `demo/`. It maps the Qdrant releases from 1.18
-to 1.20.2 onto this extension, names the gaps that matter for real workloads,
+to 1.20.4 onto this extension, names the gaps that matter for real workloads,
 and describes where Qdrant ends and DuckDB begins.
 
 Baseline for this note and the demo:
 
 | Piece | Version | Why |
 | --- | --- | --- |
-| Qdrant server | `v1.20.2` | Current patch release. BM25, Turbo8/16, batch search fixes. |
-| Rust client | `qdrant-client` 1.20.0 | Latest crate; wire-compatible with 1.20.2. |
-| DuckDB | `v2.0.0` | The only version the extension loads in. |
+| Qdrant server | `v1.20.4` | Current patch release (2026-12-15). BM25, Turbo8/16, batch search fixes. |
+| Rust client | `qdrant-client` 1.20.0 | Latest crate; wire-compatible with 1.20.4. |
+| DuckDB | `v2.0.1` | The only version the extension loads in. |
 | DuckDB VSS | bundled with DuckDB 2.0 | Local HNSW for offline and rerank work. |
 
 ## What changed since 1.18, and what it means here
@@ -88,6 +88,24 @@ batch of queries sharing one filter is a first-class server operation, and
 `qdrant_batch` now sends it as one RPC. `qdrant_hybrid_text` fuses a dense
 prefetch and a BM25 text prefetch on the server, so the lexical leg needs no
 sparse model.
+
+### 1.20.3
+
+- Faster sparse search and BM25 scans, filter ordering, cold payload-index
+  reads, and upserts; several cluster, snapshot, and consensus fixes.
+- Security fixes only in REST/gRPC validation paths; no request or response
+  shape change used by this extension.
+
+Extension impact: none. The gRPC protobuf API used by `qdrant-client` 1.20.0 is
+unchanged.
+
+### 1.20.4
+
+- Fixes consensus getting stuck when deleting a named vector from a collection
+  with deferred points.
+
+Extension impact: none. This is a single server fix; no client or proto update
+is needed. The live test runs against `qdrant/qdrant:v1.20.4`.
 
 ## Capability map
 
@@ -208,7 +226,7 @@ Three tiers, one dataset, shared ids:
 ```text
                     HF snapshot / parquet
                      /                \
-             Qdrant 1.20.2        DuckDB 2.0
+             Qdrant 1.20.4        DuckDB 2.0.1
              HNSW + filters       typed columns + SQL
              BM25 payload index   joins, aggregates, nDCG
                      \                /
@@ -253,7 +271,7 @@ From the DuckDB search notes (branch `audit/retrieval-follow-up` of
   `array_distance`, `ip` with `array_negative_inner_product`. A mismatch is a
   silent scan.
 - `hnsw_prefilter` defaults to true. Do not disable it on selective filters.
-- On DuckDB 2.0.0 do not paginate with `OFFSET`; the HNSW scan repeats the
+- On DuckDB 2.0.1 check the HNSW plan before paginating with `OFFSET`; the HNSW scan can repeat the
   first page. Fetch `k + offset` and slice.
 - Persistence is experimental: set `hnsw_enable_experimental_persistence`
   after `LOAD vss`, and keep a backup. The index is not buffer-managed, so it
@@ -340,13 +358,14 @@ when `QDRANT_TEST_URL` points at a gRPC endpoint; it includes a BM25 index,
 `qdrant_text` with `k`/`b`, `qdrant_batch` dense and text parity against
 single-query calls on `(id, score)`, `qdrant_hybrid_text`, fused paging to 130
 distinct rows, and the 128-row batch limit error. The `Live Qdrant` workflow runs
-it on every pull request against `qdrant/qdrant:v1.20.2` in a service
+it on every pull request against `qdrant/qdrant:v1.20.4` in a service
 container.
 
 The demo ran end to end on Windows: Qdrant `v1.20.2` in Docker (WSL2), DuckDB
 `v2.0.0` CLI, the extension built from this tree, and the published ESCI
-snapshot (164,900 points). With the first 50 judged queries, re-measured on
-1.20.2:
+snapshot (164,900 points). That run is frozen below; the current supported
+baseline is Qdrant 1.20.4 / DuckDB 2.0.1. With the first 50 judged queries,
+re-measured on 1.20.2:
 
 | Run | nDCG@10 |
 | --- | --- |
@@ -369,6 +388,10 @@ is one RPC against 50; the demo does not time it. Run
 `python demo/batch_parity.py` to repeat the comparison from a fresh in-memory
 database; it prints the row counts, both `EXCEPT` counts, and the
 score-difference count.
+
+The live workflow now targets `qdrant/qdrant:v1.20.4` and DuckDB 2.0.1. The
+ESCI demo numbers above are kept as the frozen 2026-11-18 run on Qdrant 1.20.2
+and DuckDB 2.0.0; they were not re-measured on the patch releases.
 
 Fused paging: `qdrant_hybrid_text` with `"limit" := 150` on esci-products
 returned 150 rows and 150 distinct ids. The fix is a per-page `offset` on the

@@ -4,9 +4,9 @@ use std::sync::Mutex;
 
 use duckdb_neo::{
     DuckDBType, Result,
-    bind_arguments::BindArgument,
+    bind_arguments::BindArguments,
     connection::Context,
-    data_chunk::DataChunkRef,
+    data_chunk::DataChunk,
     error::Error,
     extension::Extension,
     signature::{FunctionDocumentationBuilder, FunctionParameter, SignatureBuilder},
@@ -20,7 +20,7 @@ use qdrant_client::qdrant::CollectionStatus;
 use crate::CATEGORY;
 use crate::args::{failure, optional_string, required_string};
 use crate::client::Endpoint;
-use crate::client::{client, retry};
+use crate::client::{check_deadline, client, deadline, retry};
 use crate::emit::Fetched;
 use crate::error::context;
 use crate::settings::endpoint;
@@ -49,7 +49,7 @@ struct InfoTable;
 
 fn connection_args(
     context: &Context,
-    arguments: &[BindArgument],
+    arguments: &BindArguments<'_>,
     start: usize,
 ) -> Result<Endpoint> {
     endpoint(
@@ -70,27 +70,17 @@ impl TableFunctionCallbacks for ListTable {
 
     fn init_global_state(
         &self,
-        _bind_data: &Self::BindData,
         _context: &Context,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<(Option<Self::GlobalState>, Option<usize>)> {
-        Ok((Some(Mutex::new(Fetched::new())), Some(1)))
-    }
-
-    fn init_local_state(
-        &self,
         _bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _context: &Context,
         _column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::LocalState>> {
-        Ok(None)
+    ) -> Result<Option<Self::GlobalState>> {
+        Ok(Some(Mutex::new(Fetched::new())))
     }
 
     fn bind(
         &self,
         context: &Context,
-        arguments: Vec<BindArgument>,
+        arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
         bind_handle.add_result_column("name", &String::logical_type(context)?)?;
@@ -101,11 +91,11 @@ impl TableFunctionCallbacks for ListTable {
 
     fn exec(
         &self,
-        bind_data: &Self::BindData,
-        global_state: Option<&Self::GlobalState>,
-        _local_state: Option<&mut Self::LocalState>,
         _context: &Context,
-        mut output: DataChunkRef<'_>,
+        bind_data: &Self::BindData,
+        _local_state: Option<&mut Self::LocalState>,
+        global_state: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
         let state = global_state
@@ -121,7 +111,7 @@ impl TableFunctionCallbacks for ListTable {
         name.set_size(count)?;
         let mut writer = name.writer()?;
         for index in 0..count {
-            writer.set(index, Some(&scan.rows[start + index]))?;
+            writer.set(index, &scan.rows[start + index])?;
         }
         scan.next = end;
         Ok(())
@@ -135,27 +125,17 @@ impl TableFunctionCallbacks for InfoTable {
 
     fn init_global_state(
         &self,
-        _bind_data: &Self::BindData,
         _context: &Context,
-        _column_data: InitColumnData<'_>,
-    ) -> Result<(Option<Self::GlobalState>, Option<usize>)> {
-        Ok((Some(Mutex::new(Fetched::new())), Some(1)))
-    }
-
-    fn init_local_state(
-        &self,
         _bind_data: &Self::BindData,
-        _global_state: Option<&Self::GlobalState>,
-        _context: &Context,
         _column_data: InitColumnData<'_>,
-    ) -> Result<Option<Self::LocalState>> {
-        Ok(None)
+    ) -> Result<Option<Self::GlobalState>> {
+        Ok(Some(Mutex::new(Fetched::new())))
     }
 
     fn bind(
         &self,
         context: &Context,
-        arguments: Vec<BindArgument>,
+        arguments: BindArguments<'_>,
         bind_handle: BindFunctionHandle<'_>,
     ) -> Result<Self::BindData> {
         bind_handle.add_result_column("status", &String::logical_type(context)?)?;
@@ -171,11 +151,11 @@ impl TableFunctionCallbacks for InfoTable {
 
     fn exec(
         &self,
-        bind_data: &Self::BindData,
-        global_state: Option<&Self::GlobalState>,
-        _local_state: Option<&mut Self::LocalState>,
         _context: &Context,
-        mut output: DataChunkRef<'_>,
+        bind_data: &Self::BindData,
+        _local_state: Option<&mut Self::LocalState>,
+        global_state: Option<&Self::GlobalState>,
+        output: &mut DataChunk<'_>,
         _column_info: ExecColumnInfo<'_>,
     ) -> Result<()> {
         let state = global_state
@@ -192,16 +172,14 @@ impl TableFunctionCallbacks for InfoTable {
             column.set_size(count)?;
             let mut writer = column.writer()?;
             for index in 0..count {
-                writer.set(index, Some(&scan.rows[start + index].status))?;
+                writer.set(index, &scan.rows[start + index].status)?;
             }
         }
-        write_i64(&mut output, 1, count, start, &scan.rows, |row| {
-            row.points_count
-        })?;
-        write_i64(&mut output, 2, count, start, &scan.rows, |row| {
+        write_i64(output, 1, count, start, &scan.rows, |row| row.points_count)?;
+        write_i64(output, 2, count, start, &scan.rows, |row| {
             row.indexed_vectors_count
         })?;
-        write_i64(&mut output, 3, count, start, &scan.rows, |row| {
+        write_i64(output, 3, count, start, &scan.rows, |row| {
             row.segments_count
         })?;
         {
@@ -209,7 +187,7 @@ impl TableFunctionCallbacks for InfoTable {
             column.set_size(count)?;
             let mut writer = column.writer()?;
             for index in 0..count {
-                writer.set(index, scan.rows[start + index].created_at.as_deref())?;
+                writer.set_option(index, scan.rows[start + index].created_at.as_deref())?;
             }
         }
         scan.next = end;
@@ -218,7 +196,7 @@ impl TableFunctionCallbacks for InfoTable {
 }
 
 fn write_i64(
-    output: &mut DataChunkRef<'_>,
+    output: &mut DataChunk<'_>,
     column_index: usize,
     count: usize,
     start: usize,
@@ -229,18 +207,21 @@ fn write_i64(
     column.set_size(count)?;
     let mut writer = column.writer()?;
     for index in 0..count {
-        writer.set(index, Some(value(&rows[start + index])))?;
+        writer.set(index, &(value(&rows[start + index])))?;
     }
     Ok(())
 }
 
 pub fn list_collections(endpoint: &Endpoint) -> std::result::Result<Vec<String>, String> {
+    let deadline_at = deadline(endpoint);
+    check_deadline(deadline_at)?;
     let qdrant = client(endpoint)?;
-    let response = retry(|| {
+    let response = retry(deadline_at, endpoint.max_concurrent_calls, || {
         let qdrant = qdrant.clone();
         async move { qdrant.list_collections().await }
     })
     .map_err(|err| format!("qdrant_collections failed: {err}"))?;
+    check_deadline(deadline_at)?;
     Ok(response
         .collections
         .into_iter()
@@ -249,14 +230,17 @@ pub fn list_collections(endpoint: &Endpoint) -> std::result::Result<Vec<String>,
 }
 
 fn collection_info(bind: &InfoBind) -> std::result::Result<Vec<InfoRow>, String> {
+    let deadline_at = deadline(&bind.endpoint);
+    check_deadline(deadline_at)?;
     let qdrant = client(&bind.endpoint)?;
     let name = bind.name.clone();
-    let response = retry(|| {
+    let response = retry(deadline_at, bind.endpoint.max_concurrent_calls, || {
         let qdrant = qdrant.clone();
         let name = name.clone();
         async move { qdrant.collection_info(name).await }
     })
     .map_err(|err| context("qdrant_collection_info", &bind.name, err))?;
+    check_deadline(deadline_at)?;
     let info = response.result.ok_or_else(|| {
         format!(
             "qdrant_collection_info collection={} returned no info",

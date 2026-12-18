@@ -12,20 +12,49 @@ If you want the measured demo with a real corpus, use
 
 | Piece | Version | Why |
 | --- | --- | --- |
-| Qdrant server | 1.20.2 | BM25 text search needs 1.20+, and the demo targets 1.20.2 |
-| DuckDB | 2.0.0 | the extension loads only in this version, and only unsigned |
-| Rust toolchain | stable | `make debug` builds the extension locally |
+| Qdrant server | 1.20.4 | BM25 text search needs 1.20+; 1.20.4 is the current patch release |
+| DuckDB | 2.0.1 | the extension loads only in this version; the published repository build is signed |
+| DuckDB extension | signed repository (after release) | install with SQL below; no clone or Rust build |
 
 A Qdrant collection with a dense vector named `dense` is assumed below. Named
 vectors are optional for `qdrant_batch`, but the examples use one.
 
-## Build and load
+## Install and load
 
-```bash
-make configure
-make debug
-duckdb -unsigned -cmd "LOAD 'build/debug/extension/qdrant/qdrant.duckdb_extension';"
+Start DuckDB 2.0.1 (`duckdb --version` must print `v2.0.1`). Register the
+signed repository once per machine and install the extension:
+
+```sql
+SET allow_extension_repositories = 'allowed';
+CREATE EXTENSION REPOSITORY veristamp
+    WITH PREFIX 'https://srimon12.github.io/duckdb-qdrant-extension'
+    USING PUBLIC KEYS
+        '-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmQplT5A2Z6aDr41MaH6m
+gQCA+9KG8+Fk8IeQBiBc2tr+zMJ3xat4OIkie13PBCncDzOS18hMxFPmzGg7a9so
+LCbBi9iOKSOxDgyDhu5M4IBay9ZiTIGaCNcM+GNG7Oohl4ODXB1NXozrzmBoi3EK
+trUft5c4Ab0k+sAF14zg+SHrplbeqonbI4aX45qEHlHoiOgFrk2lnU8tfz3HIsLe
+b/RPM5l1Nj9i6kSV3Qc/lq9jHaJ6DrWZFVtIFvQTn3Ffzq+e8Ao6joC8ptf/sVJl
+9wzYq/Yx6kFGoonn1AhrFnYpwXC92rhiamDZAXBU4/QGW8uYv53op+VEX78Tm+UJ
+UwIDAQAB
+-----END PUBLIC KEY-----',
+        '-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAv952hCdQfVoXZ5CGx6Jy
+Riv5TMdqoYpejIRMGsRMIIl5odIlIz8On7GTuyBGEO3frTKQWalBAmAU3y2VWdi4
+LuEU4fcj8rPmXhefPwT/vEEqOYW8oxR5HPry8MeJ3cMt6dxqGoJgGprPflG5PMMQ
+3UUNsTxKbf4NUl4i1RaSdt/tOEfM5wopVLiWI9eeFNIvpklhKrzouFxNYiwNbw0v
+nRGUgvdIyI9ncP+WKsyLWKonskHnGzaSSc7TIzBRSyCBP2JW/3kVdc2oQDbKLuSg
+pk8XYlwJytms4SsCYp97tHFOrAD1yJk/vPCwKQPqS0bQ+L7YbMs/rUi69Mj1PffE
+nwIDAQAB
+-----END PUBLIC KEY-----';
+
+INSTALL AND LOAD qdrant FROM veristamp;
 ```
+
+If the repository URL returns `404`, Pages has not been enabled or no release
+tag has been published yet; see the [main README](../README.md#install) for the
+keyless variant and verification steps. In later sessions load with
+`LOAD qdrant FROM veristamp;`.
 
 Inside the shell:
 
@@ -35,7 +64,15 @@ SET qdrant_api_key = '';
 ```
 
 `qdrant_api_key` defaults to `QDRANT_API_KEY`. An empty key sends no key, and the
-extension never writes the key into an error message.
+extension never writes the key into an error message. `current_setting('qdrant_api_key')`
+returns an opaque process-local token, not the key. Use `SET qdrant_ca_cert_path`,
+`SET qdrant_proxy` (`http://host:port` HTTP CONNECT), and `SET qdrant_allow_hosts`
+for endpoint controls. Plaintext `http://` to a non-loopback host is rejected
+unless `SET qdrant_allow_insecure_http = true`. Writes stay disabled until
+`SET qdrant_allow_writes = true`; that setting is a session-settable guard
+against accidental writes, not a privilege boundary. `qdrant_max_points`,
+`qdrant_deadline_ms` (default 300000 ms; 0 disables), the message byte budgets,
+and the concurrency cap bound large calls.
 
 ## Turn on BM25 for one payload field
 
@@ -114,14 +151,16 @@ FROM qdrant_hybrid_text(
   dense_using := 'dense',
   text_field := 'text',
   prefetch_limit := 100,
+  k := 1.5,
+  b := 0.5,
   "limit" := 10
 );
 ```
 
 `prefetch_limit` is the candidate pool for each leg. It must be at least
 `limit + offset`; the extension raises the floor to the requested limit when it
-pages. The text prefetch always uses Qdrant's default BM25 `k` and `b`; this
-function does not expose them.
+pages. `k` and `b` tune BM25 on the text leg with the same defaults and bounds as
+`qdrant_text` (`1.2` and `0.75`; `'NaN'` or `0` sends no value).
 
 ## 3. BM25 knobs on `qdrant_text`
 
@@ -156,6 +195,17 @@ FROM qdrant_collection_info(collection := 'articles');
 sent no timestamp, which happens on older Qdrant versions, or when the value is
 before the Unix epoch. `NULL` does not mean the column is missing.
 
+`qdrant_query`, `qdrant_text`, `qdrant_hybrid`, `qdrant_hybrid_text`,
+`qdrant_batch`, `qdrant_recommend`, `qdrant_discover`, and `qdrant_context`
+accept `filter_sql` (SQL-like payload predicates lowered to Qdrant filters) and
+`hnsw_ef` (dense HNSW beam size; applied to dense legs and ignored by pure BM25
+ranking) at the end of their named arguments. For typed joins and `GROUP BY`,
+use `qdrant_scan(collection := 'articles', fields := 'title VARCHAR, year BIGINT', "limit" := 1000)`;
+it returns `_qdrant_id`, nullable `_qdrant_score`, and typed payload columns with
+projection pushdown and dotted nested payload paths. See the
+[main README](../README.md#settings) for the safety settings and the checked
+`qdrant_raw_query` JSON form.
+
 ## SQL syntax note
 
 DuckDB named arguments whose names are SQL keywords must be quoted: `"using"`,
@@ -166,7 +216,8 @@ the quoted form.
 
 - `qdrant_batch` returns one page per query. `limit` above 128 is an error.
 - `qdrant_batch` has no per-query filter. One filter applies to the batch.
-- `qdrant_hybrid_text` exposes no BM25 `k`/`b`.
+- `qdrant_scan` SQL `WHERE` filters only the rows fetched up to `limit`; use
+  `filter_sql`/`filter` for server-side filtering.
 - Fused paging sets `offset` with one prefetch pool. Results were stable in
   tests, but Qdrant does not guarantee the order of fused score ties, so a tie
   on a page boundary can repeat or skip a point.
@@ -176,6 +227,10 @@ the quoted form.
 - The extension does not embed text. Vectors come from your model.
 
 ## What the demo measured
+
+These numbers are a frozen run from 2026-11-18 on Qdrant 1.20.2 and DuckDB
+2.0.0; they have not been re-measured on Qdrant 1.20.4 / DuckDB 2.0.1. The SQL
+shape is unchanged.
 
 The repository's ESCI demo restores a published snapshot of 164,900 products
 with 384-dimensional `multilingual-e5-small` vectors, then scores four runs over

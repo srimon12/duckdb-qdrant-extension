@@ -1,4 +1,7 @@
-# Roadmap: retrieval in SQL, 1.20.2
+# Roadmap: retrieval in SQL, 1.20.2 (historical)
+
+Historical design record for the 1.20.2 change. Current release target is
+DuckDB 2.0.1 and Qdrant 1.20.4; see the README for current install and status.
 
 Status: implemented on `feat/1.20.2-batch-hybrid-demo`. The decisions below are
 the ones the code follows; where implementation differs, the note is inline.
@@ -169,6 +172,7 @@ not depend on it. Parity, overhead, and cross-engine fusion are the bench's job.
 ## Sources
 
 - Qdrant 1.20.2: https://github.com/qdrant/qdrant/releases/tag/v1.20.2
+- Qdrant 1.20.4: https://github.com/qdrant/qdrant/releases/tag/v1.20.4
 - Qdrant 1.20.0: https://github.com/qdrant/qdrant/releases/tag/v1.20.0
 - Qdrant BM25 on a payload index:
   https://qdrant.tech/documentation/search/text-search/full-text-search/

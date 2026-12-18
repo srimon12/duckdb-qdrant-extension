@@ -13,14 +13,17 @@ mod collections;
 mod discover;
 mod emit;
 mod error;
+mod filter_sql;
 mod hybrid;
 mod query;
+mod raw;
 mod recommend;
 mod result;
 mod run;
 mod scroll;
 mod settings;
 mod text;
+mod typed;
 mod types;
 mod upsert;
 
@@ -45,6 +48,8 @@ pub fn register(extension: &Extension) -> Result<()> {
     scroll::register(extension)?;
     collections::register(extension)?;
     upsert::register(extension)?;
+    typed::register(extension)?;
+    raw::register(extension)?;
     Ok(())
 }
 
